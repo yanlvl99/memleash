@@ -6,7 +6,7 @@ labels: enhancement
 ---
 
 ## Problem or use case
-<!-- What are you trying to build or solve with `sentry-src` that isn't possible or ergonomic right now? -->
+<!-- What are you trying to build or solve with `memleash` that isn't possible or ergonomic right now? -->
 
 
 ## Proposed solution
