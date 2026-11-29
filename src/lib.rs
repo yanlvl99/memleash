@@ -265,4 +265,56 @@ mod tests {
         assert!(missing.processes.is_empty());
         assert_eq!(missing.window_state, WindowState::NotFound);
     }
+
+    #[test]
+    fn snapshot_cap_all_and_release_all_enforce_and_restore_limits() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let mut buf = vec![1u8; win32::utils::mb_to_bytes(48)];
+
+        let touch_all = |data: &mut [u8], val: u8| {
+            for b in data.iter_mut().step_by(4096) {
+                *b = val;
+            }
+            std::hint::black_box(data);
+        };
+
+        let snap = AppSnapshot {
+            exe_name: "test.exe".to_string(),
+            window_state: WindowState::BackgroundVisible,
+            window: None,
+            active_audio_pids: HashSet::new(),
+            audio_available: true,
+            processes: vec![
+                fake_scanned(me, RoleConfig::new(4, 32).unmanaged()),
+                fake_scanned(me, RoleConfig::new(4, 32).with_initial_mb(16)),
+            ],
+        };
+
+        touch_all(&mut buf, 1);
+        let cap_report = snap.cap_all(true);
+        touch_all(&mut buf, 2);
+        let while_capped = working_set_mb(me).expect("ws while capped");
+
+        let release_report = snap.release_all();
+        touch_all(&mut buf, 3);
+        let after_release = working_set_mb(me).expect("ws after release");
+
+        drop(buf);
+
+        assert!(cap_report.is_ok());
+        assert_eq!(cap_report.succeeded, 1);
+        assert_eq!(cap_report.skipped, 1);
+        assert!(
+            while_capped <= 22.0,
+            "expected cap_all(true) with initial_mb=16 to hold, got {while_capped:.2} MB"
+        );
+
+        assert!(release_report.is_ok());
+        assert_eq!(release_report.succeeded, 1);
+        assert_eq!(release_report.skipped, 1);
+        assert!(
+            after_release >= 35.0 && after_release > while_capped + 15.0,
+            "expected release_all() to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
+        );
+    }
 }
