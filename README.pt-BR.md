@@ -66,6 +66,12 @@ cargo run --example inspect -- Chrome.exe
 cargo run --example cap_cycle -- Chrome.exe
 ```
 
+## Contribuição e Segurança
+
+- Veja [CONTRIBUTING.pt-BR.md](https://github.com/yanlvl99/memleash/blob/main/CONTRIBUTING.pt-BR.md) para relatar bugs, fluxo de trabalho e padrões de código.
+- Reporte vulnerabilidades de segurança em privado seguindo [SECURITY.pt-BR.md](https://github.com/yanlvl99/memleash/blob/main/SECURITY.pt-BR.md).
+- A participação segue [CODE_OF_CONDUCT.pt-BR.md](https://github.com/yanlvl99/memleash/blob/main/CODE_OF_CONDUCT.pt-BR.md).
+
 ## Licença
 
 Licenciado sob [MPL-2.0](https://github.com/yanlvl99/memleash/blob/main/LICENSE).
