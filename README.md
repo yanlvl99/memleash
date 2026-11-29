@@ -68,7 +68,7 @@ cargo run --example cap_cycle -- Chrome.exe
 
 ## License
 
-Licensed under [GPL-3.0-or-later](https://github.com/yanlvl99/memleash/blob/main/LICENSE).
+Licensed under [MPL-2.0](https://github.com/yanlvl99/memleash/blob/main/LICENSE).
 
 ---
 
