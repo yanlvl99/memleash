@@ -29,31 +29,31 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked
 
-      - name: Set up virtual audio device (Scream)
-        shell: pwsh
-        run: |
-          Set-Service -Name AudioEndpointBuilder -StartupType Automatic
-          Start-Service -Name AudioEndpointBuilder
-          Set-Service -Name Audiosrv -StartupType Automatic
-          Start-Service -Name Audiosrv
-
-          $zip = "$env:TEMP\Scream3.6.zip"
-          $dir = "$env:TEMP\Scream"
-          Invoke-WebRequest -Uri "https://github.com/duncanthrax/scream/releases/download/3.6/Scream3.6.zip" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-
-          $sys = Get-ChildItem -Path $dir -Recurse -Filter "Scream.sys" | Select-Object -First 1
-          $inf = Get-ChildItem -Path $dir -Recurse -Filter "Scream.inf" | Select-Object -First 1
-          $devcon = Get-ChildItem -Path $dir -Recurse -Filter "devcon.exe" | Select-Object -First 1
-
-          $cert = (Get-AuthenticodeSignature $sys.FullName).SignerCertificate
-          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("TrustedPublisher", "LocalMachine")
-          $store.Open("ReadWrite")
-          $store.Add($cert)
-          $store.Close()
-
-          & $devcon.FullName install $inf.FullName "*Scream"
-          Get-CimInstance Win32_SoundDevice | Select-Object Name, Status
+      # - name: Set up virtual audio device (Scream)
+      #   shell: pwsh
+      #   run: |
+      #     Set-Service -Name AudioEndpointBuilder -StartupType Automatic
+      #     Start-Service -Name AudioEndpointBuilder
+      #     Set-Service -Name Audiosrv -StartupType Automatic
+      #     Start-Service -Name Audiosrv
+      #
+      #     $zip = "$env:TEMP\Scream3.6.zip"
+      #     $dir = "$env:TEMP\Scream"
+      #     Invoke-WebRequest -Uri "https://github.com/duncanthrax/scream/releases/download/3.6/Scream3.6.zip" -OutFile $zip
+      #     Expand-Archive -Path $zip -DestinationPath $dir -Force
+      #
+      #     $sys = Get-ChildItem -Path $dir -Recurse -Filter "Scream.sys" | Select-Object -First 1
+      #     $inf = Get-ChildItem -Path $dir -Recurse -Filter "Scream.inf" | Select-Object -First 1
+      #     $devcon = Get-ChildItem -Path $dir -Recurse -Filter "devcon.exe" | Select-Object -First 1
+      #
+      #     $cert = (Get-AuthenticodeSignature $sys.FullName).SignerCertificate
+      #     $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("TrustedPublisher", "LocalMachine")
+      #     $store.Open("ReadWrite")
+      #     $store.Add($cert)
+      #     $store.Close()
+      #
+      #     & $devcon.FullName install $inf.FullName "*Scream"
+      #     Get-CimInstance Win32_SoundDevice | Select-Object Name, Status
 
       - name: Run tests
         run: cargo test --workspace --locked
