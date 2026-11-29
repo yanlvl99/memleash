@@ -234,4 +234,75 @@ mod tests {
         let tray_hidden = [win(4, false, true, 0)];
         assert_eq!(classify_windows(&tray_hidden, false).0, WindowState::Hidden);
     }
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new(title: windows::core::PCWSTR) -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+            };
+            use windows::core::w;
+
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    title,
+                    WS_OVERLAPPEDWINDOW,
+                    100,
+                    100,
+                    320,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("CreateWindowExW");
+            Self(hwnd)
+        }
+
+        fn hwnd_usize(&self) -> usize {
+            self.0.0 as usize
+        }
+
+        fn show(&self, cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
+            use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
+            let _ = unsafe { ShowWindow(self.0, cmd) };
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn find_windows_discovers_and_cleans_up_live_window() {
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+        use windows::core::w;
+
+        let pid = std::process::id();
+        let window = TestWindow::new(w!("memleash-test-window"));
+        window.show(SW_SHOWNOACTIVATE);
+        let hwnd = window.hwnd_usize();
+
+        let found = find_windows(&[pid]);
+        let cand = found
+            .iter()
+            .find(|c| c.hwnd == hwnd)
+            .expect("created window should be enumerated");
+        assert_eq!(cand.title, "memleash-test-window");
+        assert!(cand.on_screen);
+        assert!(!cand.iconic);
+        assert!(cand.area > 0);
+
+        drop(window);
+        let after_drop = find_windows(&[pid]);
+        assert!(!after_drop.iter().any(|c| c.hwnd == hwnd));
+    }
 }
