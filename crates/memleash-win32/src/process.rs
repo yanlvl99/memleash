@@ -331,20 +331,46 @@ mod tests {
     }
 
     #[test]
-    fn cap_trim_and_release_cycle_on_current_process() {
+    fn cap_enforces_ceiling_and_release_allows_growth() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
-        let buf = vec![1u8; crate::utils::mb_to_bytes(32)];
+        let page = page_size();
+        let mut buf = vec![1u8; crate::utils::mb_to_bytes(48)];
 
+        let touch_all = |data: &mut [u8], val: u8| {
+            for b in data.iter_mut().step_by(page) {
+                *b = val;
+            }
+            std::hint::black_box(data);
+        };
+
+        touch_all(&mut buf, 1);
         let before = working_set_mb(me).expect("ws before");
-        cap(me, 8).expect("cap");
+
+        cap(me, 16).expect("cap");
         empty_working_set(me).expect("empty_working_set");
-        let after = working_set_mb(me).expect("ws after");
+        let after_trim = working_set_mb(me).expect("ws after trim");
+
+        touch_all(&mut buf, 2);
+        let while_capped = working_set_mb(me).expect("ws while capped");
+
         release(me).expect("release");
+        touch_all(&mut buf, 3);
+        let after_release = working_set_mb(me).expect("ws after release");
 
         drop(buf);
+
+        assert!(before >= 40.0, "expected >= 40 MB allocated, got {before:.2} MB");
         assert!(
-            after < before,
-            "expected WS to drop: before={before:.2} MB, after={after:.2} MB"
+            after_trim < before,
+            "expected trim to drop WS: before={before:.2} MB, after_trim={after_trim:.2} MB"
+        );
+        assert!(
+            while_capped <= 22.0,
+            "expected 16 MB cap to hold while touching 48 MB, got {while_capped:.2} MB"
+        );
+        assert!(
+            after_release >= 35.0 && after_release > while_capped + 15.0,
+            "expected release to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
         );
     }
 }
