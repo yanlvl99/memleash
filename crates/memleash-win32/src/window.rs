@@ -234,4 +234,102 @@ mod tests {
         let tray_hidden = [win(4, false, true, 0)];
         assert_eq!(classify_windows(&tray_hidden, false).0, WindowState::Hidden);
     }
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new(title: windows::core::PCWSTR) -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+            };
+            use windows::core::w;
+
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    title,
+                    WS_OVERLAPPEDWINDOW,
+                    100,
+                    100,
+                    320,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("CreateWindowExW");
+            Self(hwnd)
+        }
+
+        fn hwnd_usize(&self) -> usize {
+            self.0.0 as usize
+        }
+
+        fn show(&self, cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
+            use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
+            let _ = unsafe { ShowWindow(self.0, cmd) };
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn live_window_transitions_visible_minimized_hidden_and_not_found() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE};
+        use windows::core::w;
+
+        let pid = std::process::id();
+        assert_eq!(window_state(&[pid]).0, WindowState::NotFound);
+
+        let window = TestWindow::new(w!("memleash-test-window"));
+        let hwnd = window.hwnd_usize();
+
+        window.show(SW_SHOWNOACTIVATE);
+        let found = find_windows(&[pid]);
+        let cand = found
+            .iter()
+            .find(|c| c.hwnd == hwnd)
+            .expect("visible window should be enumerated");
+        assert_eq!(cand.title, "memleash-test-window");
+        assert!(cand.on_screen);
+        assert!(!cand.iconic);
+        assert!(cand.area > 0);
+        assert!(matches!(
+            window_state(&[pid]).0,
+            WindowState::BackgroundVisible | WindowState::Foreground
+        ));
+
+        window.show(SW_MINIMIZE);
+        let found = find_windows(&[pid]);
+        let cand = found
+            .iter()
+            .find(|c| c.hwnd == hwnd)
+            .expect("minimized window should be enumerated");
+        assert!(cand.on_screen);
+        assert!(cand.iconic);
+        assert_eq!(classify_windows(&found, false).0, WindowState::Minimized);
+
+        // Hiding a minimized window mirrors tray-hidden apps (SW_HIDE while WS_MINIMIZE stays set).
+        window.show(SW_HIDE);
+        let found = find_windows(&[pid]);
+        let cand = found
+            .iter()
+            .find(|c| c.hwnd == hwnd)
+            .expect("hidden window should still be enumerated");
+        assert!(!cand.on_screen);
+        assert_eq!(window_state(&[pid]).0, WindowState::Hidden);
+
+        drop(window);
+        let after_drop = find_windows(&[pid]);
+        assert!(!after_drop.iter().any(|c| c.hwnd == hwnd));
+        assert_eq!(window_state(&[pid]).0, WindowState::NotFound);
+    }
 }
