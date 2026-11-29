@@ -282,27 +282,54 @@ mod tests {
     }
 
     #[test]
-    fn find_windows_discovers_and_cleans_up_live_window() {
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+    fn live_window_transitions_visible_minimized_hidden_and_not_found() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE};
         use windows::core::w;
 
         let pid = std::process::id();
+        assert_eq!(window_state(&[pid]).0, WindowState::NotFound);
+
         let window = TestWindow::new(w!("memleash-test-window"));
-        window.show(SW_SHOWNOACTIVATE);
         let hwnd = window.hwnd_usize();
 
+        window.show(SW_SHOWNOACTIVATE);
         let found = find_windows(&[pid]);
         let cand = found
             .iter()
             .find(|c| c.hwnd == hwnd)
-            .expect("created window should be enumerated");
+            .expect("visible window should be enumerated");
         assert_eq!(cand.title, "memleash-test-window");
         assert!(cand.on_screen);
         assert!(!cand.iconic);
         assert!(cand.area > 0);
+        assert!(matches!(
+            window_state(&[pid]).0,
+            WindowState::BackgroundVisible | WindowState::Foreground
+        ));
+
+        window.show(SW_MINIMIZE);
+        let found = find_windows(&[pid]);
+        let cand = found
+            .iter()
+            .find(|c| c.hwnd == hwnd)
+            .expect("minimized window should be enumerated");
+        assert!(cand.on_screen);
+        assert!(cand.iconic);
+        assert_eq!(classify_windows(&found, false).0, WindowState::Minimized);
+
+        // Hiding a minimized window mirrors tray-hidden apps (SW_HIDE while WS_MINIMIZE stays set).
+        window.show(SW_HIDE);
+        let found = find_windows(&[pid]);
+        let cand = found
+            .iter()
+            .find(|c| c.hwnd == hwnd)
+            .expect("hidden window should still be enumerated");
+        assert!(!cand.on_screen);
+        assert_eq!(window_state(&[pid]).0, WindowState::Hidden);
 
         drop(window);
         let after_drop = find_windows(&[pid]);
         assert!(!after_drop.iter().any(|c| c.hwnd == hwnd));
+        assert_eq!(window_state(&[pid]).0, WindowState::NotFound);
     }
 }
