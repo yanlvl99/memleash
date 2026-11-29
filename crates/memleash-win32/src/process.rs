@@ -359,7 +359,10 @@ mod tests {
 
         drop(buf);
 
-        assert!(before >= 40.0, "expected >= 40 MB allocated, got {before:.2} MB");
+        assert!(
+            before >= 40.0,
+            "expected >= 40 MB allocated, got {before:.2} MB"
+        );
         assert!(
             after_trim < before,
             "expected trim to drop WS: before={before:.2} MB, after_trim={after_trim:.2} MB"
