@@ -12,7 +12,7 @@ O `memleash` está em desenvolvimento ativo pré-`1.0`. Correções de seguranç
 
 ## Escopo
 
-O `memleash` chama diretamente APIs de processo e memória do Windows (`OpenProcess`, `ReadProcessMemory` no PEB remoto, `SetProcessWorkingSetSizeEx`, `EmptyWorkingSet`, DWM e COM/WASAPI). Relatos relevantes incluem:
+O `memleash` chama diretamente APIs de processo e memória do Windows ([`OpenProcess`](https://learn.microsoft.com/pt-br/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess), [`ReadProcessMemory`](https://learn.microsoft.com/pt-br/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory) no PEB remoto, [`SetProcessWorkingSetSizeEx`](https://learn.microsoft.com/pt-br/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex), [`EmptyWorkingSet`](https://learn.microsoft.com/pt-br/windows/win32/api/psapi/nf-psapi-emptyworkingset), [DWM](https://learn.microsoft.com/pt-br/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) e COM/[WASAPI](https://learn.microsoft.com/pt-br/windows/win32/coreaudio/wasapi)). Relatos relevantes incluem:
 
 - Falhas de segurança de memória (*soundness*) ou *undefined behavior* em blocos `unsafe` (FFI, casts de ponteiro, ciclo de vida de handles, invariantes de `Send`/`Sync`).
 - Bypass ou *race conditions* na verificação contra reutilização de PID (`creation_time` em `ProcessId`) que permitam modificar um processo não intencional.

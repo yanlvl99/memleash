@@ -12,7 +12,7 @@
 
 ## Scope
 
-`memleash` interacts directly with Windows process and memory APIs (`OpenProcess`, `ReadProcessMemory` on remote PEBs, `SetProcessWorkingSetSizeEx`, `EmptyWorkingSet`, DWM, and WASAPI COM). Relevant security reports include:
+`memleash` interacts directly with Windows process and memory APIs ([`OpenProcess`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess), [`ReadProcessMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory) on remote PEBs, [`SetProcessWorkingSetSizeEx`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex), [`EmptyWorkingSet`](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset), [DWM](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute), and [WASAPI](https://learn.microsoft.com/en-us/windows/win32/coreaudio/wasapi) COM). Relevant security reports include:
 
 - Soundness bugs or undefined behavior in `unsafe` blocks (FFI, pointer casts, handle lifetimes, `Send`/`Sync` invariants).
 - Bypass or race conditions in PID-reuse verification (`ProcessId` creation-time checks) that could cause `memleash` to modify an unintended process.
