@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 yanlvl99
 
 //! Windows process [working-set](https://learn.microsoft.com/en-us/windows/win32/procthread/process-working-set)
