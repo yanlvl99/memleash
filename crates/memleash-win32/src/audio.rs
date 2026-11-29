@@ -127,4 +127,85 @@ mod tests {
         let pids = active_audio_pids().expect("active_audio_pids");
         assert!(!pids.contains(&0));
     }
+
+    #[test]
+    fn active_audio_pids_tracks_live_render_session_and_ignores_silent_process() {
+        use std::process::{Child, Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Media::Audio::{AUDCLNT_SHAREMODE_SHARED, IAudioClient, eMultimedia};
+        use windows::Win32::System::Com::CoTaskMemFree;
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let _com = ComGuard::init().expect("COM init");
+        let my_pid = std::process::id();
+        assert!(!active_audio_pids().expect("before start").contains(&my_pid));
+
+        let silent_child = ChildGuard(
+            Command::new("cmd.exe")
+                .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn silent child"),
+        );
+        let child_pid = silent_child.0.id();
+
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .expect("MMDeviceEnumerator");
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+            .expect("default render audio endpoint");
+        let client: IAudioClient =
+            unsafe { device.Activate(CLSCTX_ALL, None) }.expect("activate IAudioClient");
+
+        let format = unsafe { client.GetMixFormat() }.expect("GetMixFormat");
+        let init_res =
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None) };
+        unsafe { CoTaskMemFree(Some(format.cast())) };
+        init_res.expect("IAudioClient::Initialize");
+
+        unsafe { client.Start() }.expect("IAudioClient::Start");
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let during = loop {
+            let pids = active_audio_pids().expect("during start");
+            if pids.contains(&my_pid) || Instant::now() >= deadline {
+                break pids;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            during.contains(&my_pid),
+            "expected current PID {my_pid} in active audio PIDs: {during:?}"
+        );
+        assert!(
+            !during.contains(&child_pid),
+            "silent child PID {child_pid} should not be in active audio PIDs: {during:?}"
+        );
+
+        unsafe { client.Stop() }.expect("IAudioClient::Stop");
+        drop(client);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let after = loop {
+            let pids = active_audio_pids().expect("after stop");
+            if !pids.contains(&my_pid) || Instant::now() >= deadline {
+                break pids;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            !after.contains(&my_pid),
+            "expected current PID {my_pid} to leave active audio PIDs after Stop: {after:?}"
+        );
+    }
 }
