@@ -48,6 +48,8 @@ fn main() -> memleash::Result<()> {
 }
 ```
 
+To keep a single process inside a hard working-set band instead of only capping its ceiling, call `set_working_set_limits(id, min_mb, max_mb)` with caller-chosen values (`min_mb == max_mb` pins a specific size), then `release(id)` to return to the default soft limits. These are working-set limits, not the allowed cap range in `RoleConfig`.
+
 For non-Chromium apps, build a custom profile with [`AppProfile::builder`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.builder) ([`MatchRule`](https://yanlvl99.github.io/memleash/memleash/enum.MatchRule.html), [`SubLabelRule`](https://yanlvl99.github.io/memleash/memleash/enum.SubLabelRule.html), [`RoleConfig`](https://yanlvl99.github.io/memleash/memleash/struct.RoleConfig.html)) or use [`AppProfile::single`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.single) for single-process apps.
 
 ## Workspace crates
@@ -55,7 +57,7 @@ For non-Chromium apps, build a custom profile with [`AppProfile::builder`](https
 | Crate | What it does |
 | --- | --- |
 | [`memleash`](https://yanlvl99.github.io/memleash/memleash/index.html) | Re-exports `memleash-win32` and `memleash-profiles`; adds [`scan()`](https://yanlvl99.github.io/memleash/memleash/fn.scan.html), [`AppSnapshot`](https://yanlvl99.github.io/memleash/memleash/struct.AppSnapshot.html), and batch actions (`cap_all`, `empty_all`, `release_all`). |
-| [`memleash-win32`](https://yanlvl99.github.io/memleash/memleash_win32/index.html) | Win32/WDK/COM calls: `cap`, `empty_working_set`, `release`, `inspect`, `command_line`, `find_by_name`, `window_state`, `active_audio_pids`, `system_memory`, [`MemoryWatcher`](https://yanlvl99.github.io/memleash/memleash/struct.MemoryWatcher.html). |
+| [`memleash-win32`](https://yanlvl99.github.io/memleash/memleash_win32/index.html) | Win32/WDK/COM calls: `cap`, `set_working_set_limits`, `empty_working_set`, `release`, `inspect`, `command_line`, `find_by_name`, `window_state`, `active_audio_pids`, `system_memory`, [`MemoryWatcher`](https://yanlvl99.github.io/memleash/memleash/struct.MemoryWatcher.html). |
 | [`memleash-profiles`](https://yanlvl99.github.io/memleash/memleash_profiles/index.html) | Role matching, flag-based sub-identities (`Renderer:#6`, `Utility:network`), and [`AppProfile`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html) presets. No Win32 dependency. |
 
 ## Examples
