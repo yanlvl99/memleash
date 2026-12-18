@@ -25,6 +25,9 @@ use crate::error::{Error, Result};
 const DEFAULT_MIN_PAGES: usize = 50;
 const DEFAULT_MAX_PAGES: usize = 345;
 const MIN_HARD_CAP_PAGES: usize = 20;
+// Windows rejects hard working-set limits without a fluid gap between
+// minimum and maximum (more than 8 pages); 16 is the proven margin.
+const HARD_LIMIT_GAP_PAGES: usize = 16;
 
 struct ProcessHandle(HANDLE);
 
@@ -162,7 +165,9 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 ///
 /// Unlike [`cap`], which only bounds the ceiling, the working set will not fall
 /// below `min_mb` nor exceed `max_mb`; pass `min_mb == max_mb` to pin it to a
-/// specific size. Applying the limits does not fault pages in: a working set
+/// specific size — the effective ceiling is then `min_mb` plus 16 pages,
+/// because Windows requires a fluid gap between hard limits and rejects
+/// equal bounds. Applying the limits does not fault pages in: a working set
 /// currently below `min_mb` stays below it until the process touches pages
 /// again. The values are the caller's policy: they are working-set limits, not
 /// the allowed cap range described by `RoleConfig::min_mb`/`max_mb` in
@@ -188,9 +193,14 @@ pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Re
     let min_bytes = (min_mb as usize)
         .checked_mul(1024 * 1024)
         .ok_or(Error::InvalidLimit(min_mb))?;
-    let max_bytes = (max_mb as usize)
+    let mut max_bytes = (max_mb as usize)
         .checked_mul(1024 * 1024)
         .ok_or(Error::InvalidLimit(max_mb))?;
+    if min_mb == max_mb {
+        max_bytes = max_bytes
+            .checked_add(HARD_LIMIT_GAP_PAGES * page_size())
+            .ok_or(Error::InvalidLimit(max_mb))?;
+    }
     set_working_set(
         target,
         min_bytes,
