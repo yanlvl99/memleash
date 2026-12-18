@@ -12,7 +12,7 @@ use windows::Win32::System::Memory::{
     SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::ProcessStatus::{
-    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
@@ -47,6 +47,12 @@ pub struct ProcessId {
 pub struct ProcessMetrics {
     /// Current working-set size in MiB.
     pub working_set_mb: f64,
+    /// Current private working-set size in MiB, or `None` when Windows does
+    /// not report it (see [`inspect`]).
+    pub private_working_set_mb: Option<f64>,
+    /// Private commit charge in MiB, or `None` when Windows does not report
+    /// it (see [`inspect`]).
+    pub private_mb: Option<f64>,
     /// Cumulative page-fault count reported by `GetProcessMemoryInfo`.
     pub page_fault_count: u64,
     /// Cumulative kernel + user CPU time in milliseconds.
@@ -246,11 +252,21 @@ pub fn release(target: ProcessId) -> Result<()> {
     )
 }
 
-/// Reads working-set size, page faults, and cumulative CPU time in a single handle open.
+/// Reads working-set size, private working set, private commit, page
+/// faults, and cumulative CPU time in a single handle open.
+///
+/// The private counters come from
+/// [`PROCESS_MEMORY_COUNTERS_EX2`](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2),
+/// which Windows only reports since the September 2023 cumulative update
+/// for Windows 10/11 22H2. When that read fails or reports zero,
+/// [`ProcessMetrics::private_working_set_mb`] and
+/// [`ProcessMetrics::private_mb`] are `None` and the remaining counters
+/// still come from the base `PROCESS_MEMORY_COUNTERS` read.
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
+/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`]
+/// if the base memory counters cannot be read.
 pub fn inspect(target: ProcessId) -> Result<ProcessMetrics> {
     let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION)?;
     let (_, cpu_time_ms) = handle.times()?;
@@ -264,8 +280,34 @@ pub fn inspect(target: ProcessId) -> Result<ProcessMetrics> {
             source,
         }
     })?;
+
+    let mut extended = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let extended_ok = unsafe {
+        GetProcessMemoryInfo(
+            handle.0,
+            (&raw mut extended).cast::<PROCESS_MEMORY_COUNTERS>(),
+            extended.cb,
+        )
+    }
+    .is_ok();
+    let to_mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+    let working_set_mb = if extended_ok {
+        to_mb(extended.WorkingSetSize)
+    } else {
+        to_mb(counters.WorkingSetSize)
+    };
+    let private_working_set_mb = (extended_ok && extended.PrivateWorkingSetSize > 0)
+        .then(|| to_mb(extended.PrivateWorkingSetSize));
+    let private_mb =
+        (extended_ok && extended.PrivateUsage > 0).then(|| to_mb(extended.PrivateUsage));
+
     Ok(ProcessMetrics {
-        working_set_mb: counters.WorkingSetSize as f64 / (1024.0 * 1024.0),
+        working_set_mb,
+        private_working_set_mb,
+        private_mb,
         page_fault_count: counters.PageFaultCount as u64,
         cpu_time_ms,
     })
