@@ -52,6 +52,8 @@ Para limitar um processo com mínimo e máximo hard de working set, em vez de s�
 
 `inspect(id)` reporta working set, page faults e tempo de CPU, além de private working set e commit privado (`private_working_set_mb`, `private_mb`) quando o Windows os fornece — eles são `None` em builds do Windows sem suporte a `PROCESS_MEMORY_COUNTERS_EX2` (antes da atualização cumulativa de setembro de 2023 do Windows 10/11 22H2), sem derrubar o resto da inspeção.
 
+A descoberta reporta a própria completude: `scan()` conta os processos correspondentes que não conseguiu ler (saíram durante a varredura ou negaram acesso) em `AppSnapshot::skipped_processes`, e `find_by_name()` devolve a mesma contagem em `ProcessDiscovery::skipped`. Zero significa enumeração completa; lista vazia com contagem maior que zero significa que o app pode estar rodando mas ilegível, enquanto os dois zerados significam que ele não está rodando. Falha de snapshot ou de enumeração é erro, não resultado vazio.
+
 Para apps fora do padrão Chromium, monte um perfil próprio com [`AppProfile::builder`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.builder) ([`MatchRule`](https://yanlvl99.github.io/memleash/memleash/enum.MatchRule.html), [`SubLabelRule`](https://yanlvl99.github.io/memleash/memleash/enum.SubLabelRule.html), [`RoleConfig`](https://yanlvl99.github.io/memleash/memleash/struct.RoleConfig.html)) ou use [`AppProfile::single`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.single) para apps de processo único.
 
 ## Crates do workspace

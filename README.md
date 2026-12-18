@@ -52,6 +52,8 @@ To bound a single process with hard minimum and maximum working-set limits inste
 
 `inspect(id)` reports working set, page faults, and CPU time, plus private working set and private commit (`private_working_set_mb`, `private_mb`) when Windows provides them — they are `None` on Windows builds without `PROCESS_MEMORY_COUNTERS_EX2` support (before the September 2023 cumulative update for Windows 10/11 22H2), without failing the rest of the inspection.
 
+Discovery reports its own completeness: `scan()` counts matching processes it could not read (exited mid-scan or denied access) in `AppSnapshot::skipped_processes`, and `find_by_name()` returns the same count as `ProcessDiscovery::skipped`. Zero means the enumeration was complete; an empty process list with a nonzero count means the app may be running but unreadable, while both zero means it is not running. A snapshot or enumeration failure is an error, not an empty result.
+
 For non-Chromium apps, build a custom profile with [`AppProfile::builder`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.builder) ([`MatchRule`](https://yanlvl99.github.io/memleash/memleash/enum.MatchRule.html), [`SubLabelRule`](https://yanlvl99.github.io/memleash/memleash/enum.SubLabelRule.html), [`RoleConfig`](https://yanlvl99.github.io/memleash/memleash/struct.RoleConfig.html)) or use [`AppProfile::single`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.single) for single-process apps.
 
 ## Workspace crates
