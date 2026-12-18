@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-    QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+    QUOTA_LIMITS_HARDWS_MIN_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -24,6 +25,9 @@ use crate::error::{Error, Result};
 const DEFAULT_MIN_PAGES: usize = 50;
 const DEFAULT_MAX_PAGES: usize = 345;
 const MIN_HARD_CAP_PAGES: usize = 20;
+// Windows rejects hard working-set limits without a fluid gap between
+// minimum and maximum (more than 8 pages); 16 is the proven margin.
+const HARD_LIMIT_GAP_PAGES: usize = 16;
 
 struct ProcessHandle(HANDLE);
 
@@ -147,20 +151,82 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
     }
     let max_bytes = crate::utils::mb_to_bytes(max_mb as usize);
     let min_bytes = (MIN_HARD_CAP_PAGES * page_size()).min(max_bytes);
+    set_working_set(
+        target,
+        min_bytes,
+        max_bytes,
+        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    )
+}
+
+/// Applies hard minimum and maximum working-set limits of `min_mb` and `max_mb` MiB
+/// (`QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE`) via
+/// [`SetProcessWorkingSetSizeEx`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex).
+///
+/// Unlike [`cap`], which only bounds the ceiling, the hard minimum protects
+/// the working set against the memory manager trimming it under pressure,
+/// and the hard maximum bounds its growth; pass `min_mb == max_mb` to pin it
+/// to a specific size — the effective ceiling is then `min_mb` plus 16 pages,
+/// because Windows requires a fluid gap between hard limits and rejects
+/// equal bounds. An explicit [`empty_working_set`] still empties the working
+/// set regardless of the floor, so to release memory and then bound it,
+/// trim first and apply these limits after; no resident minimum is promised
+/// right after a trim. Applying the limits does not fault pages in: a
+/// working set currently below `min_mb` stays below it until the process
+/// touches pages again. The values are the caller's policy: they are working-set limits, not
+/// the allowed cap range described by `RoleConfig::min_mb`/`max_mb` in
+/// `memleash-profiles`. Windows allocates minimum working sets first-come,
+/// first-served, so a request can be denied when other processes already hold
+/// the allowance — applying the same floor to every process in a role
+/// multiplies that reservation. Denial is returned as [`Error::Win32`], never
+/// clamped silently. Use [`release`] to return to the Windows default soft
+/// limits.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidLimit`] if `min_mb == 0`, if `max_mb < min_mb`, or if a
+/// value overflows the byte conversion, or [`Error::OpenProcess`],
+/// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
+pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Result<()> {
+    if min_mb == 0 {
+        return Err(Error::InvalidLimit(min_mb));
+    }
+    if max_mb < min_mb {
+        return Err(Error::InvalidLimit(max_mb));
+    }
+    let min_bytes = (min_mb as usize)
+        .checked_mul(1024 * 1024)
+        .ok_or(Error::InvalidLimit(min_mb))?;
+    let mut max_bytes = (max_mb as usize)
+        .checked_mul(1024 * 1024)
+        .ok_or(Error::InvalidLimit(max_mb))?;
+    if min_mb == max_mb {
+        max_bytes = max_bytes
+            .checked_add(HARD_LIMIT_GAP_PAGES * page_size())
+            .ok_or(Error::InvalidLimit(max_mb))?;
+    }
+    set_working_set(
+        target,
+        min_bytes,
+        max_bytes,
+        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    )
+}
+
+fn set_working_set(
+    target: ProcessId,
+    min_bytes: usize,
+    max_bytes: usize,
+    flags: SETPROCESSWORKINGSETSIZEEX_FLAGS,
+) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe {
-        SetProcessWorkingSetSizeEx(
-            handle.0,
-            min_bytes,
-            max_bytes,
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-        )
-    }
-    .map_err(|source| Error::Win32 {
-        operation: "SetProcessWorkingSetSizeEx",
-        source,
-    })?;
+    unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }.map_err(
+        |source| Error::Win32 {
+            operation: "SetProcessWorkingSetSizeEx",
+            source,
+        },
+    )?;
     Ok(())
 }
 
@@ -172,23 +238,12 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 /// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
 pub fn release(target: ProcessId) -> Result<()> {
     let page = page_size();
-    let min_bytes = DEFAULT_MIN_PAGES * page;
-    let max_bytes = DEFAULT_MAX_PAGES * page;
-    let handle =
-        ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe {
-        SetProcessWorkingSetSizeEx(
-            handle.0,
-            min_bytes,
-            max_bytes,
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-        )
-    }
-    .map_err(|source| Error::Win32 {
-        operation: "SetProcessWorkingSetSizeEx",
-        source,
-    })?;
-    Ok(())
+    set_working_set(
+        target,
+        DEFAULT_MIN_PAGES * page,
+        DEFAULT_MAX_PAGES * page,
+        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+    )
 }
 
 /// Reads working-set size, page faults, and cumulative CPU time in a single handle open.
@@ -312,6 +367,21 @@ mod tests {
     fn rejects_zero_limit_and_reused_pid() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         assert!(matches!(cap(me, 0), Err(Error::InvalidLimit(0))));
+        assert!(matches!(
+            set_working_set_limits(me, 0, 24),
+            Err(Error::InvalidLimit(0))
+        ));
+        assert!(matches!(
+            set_working_set_limits(me, 24, 12),
+            Err(Error::InvalidLimit(12))
+        ));
+        // Only reachable where usize is 32-bit: on 64-bit targets every
+        // u32 MiB value fits the byte conversion.
+        #[cfg(target_pointer_width = "32")]
+        assert!(matches!(
+            set_working_set_limits(me, u32::MAX, u32::MAX),
+            Err(Error::InvalidLimit(u32::MAX))
+        ));
 
         let stale = ProcessId {
             pid: me.pid,
@@ -331,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_enforces_ceiling_and_release_allows_growth() {
+    fn cap_trim_limits_and_release_cycle() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
         let mut buf = vec![1u8; crate::utils::mb_to_bytes(48)];
@@ -353,8 +423,23 @@ mod tests {
         touch_all(&mut buf, 2);
         let while_capped = working_set_mb(me).expect("ws while capped");
 
-        release(me).expect("release");
+        // Grow back well above the 24 MB floor, then trim before pinning:
+        // EmptyWorkingSet empties the working set regardless of a hard
+        // floor, so the sequence is trim first, apply limits after.
+        release(me).expect("release before limits");
         touch_all(&mut buf, 3);
+        let regrown = working_set_mb(me).expect("ws regrown before limits");
+
+        empty_working_set(me).expect("empty_working_set before limits");
+        let trimmed = working_set_mb(me).expect("ws after trim before limits");
+
+        set_working_set_limits(me, 24, 24).expect("set_working_set_limits");
+
+        touch_all(&mut buf, 4);
+        let while_pinned = working_set_mb(me).expect("ws while pinned");
+
+        release(me).expect("release");
+        touch_all(&mut buf, 5);
         let after_release = working_set_mb(me).expect("ws after release");
 
         drop(buf);
@@ -372,7 +457,25 @@ mod tests {
             "expected 16 MB cap to hold while touching 48 MB, got {while_capped:.2} MB"
         );
         assert!(
-            after_release >= 35.0 && after_release > while_capped + 15.0,
+            regrown >= 35.0,
+            "expected release to regrow WS well above the 24 MB floor before \
+             trimming, got {regrown:.2} MB"
+        );
+        assert!(
+            trimmed <= 8.0 && trimmed < regrown,
+            "expected trim from {regrown:.2} MB to empty the working set \
+             (control trim: {after_trim:.2} MB), got {trimmed:.2} MB"
+        );
+        // Touching the whole 48 MB buffer after pinning must refault up to
+        // near the floor but not past the ceiling: below 18 MB would mean
+        // pages never came back, above 30 MB a broken ceiling.
+        assert!(
+            (18.0..=30.0).contains(&while_pinned),
+            "expected 24 MB hard limits to hold while touching 48 MB after \
+             trimming to {trimmed:.2} MB, got {while_pinned:.2} MB"
+        );
+        assert!(
+            after_release >= 35.0 && after_release > while_pinned + 10.0,
             "expected release to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
         );
     }

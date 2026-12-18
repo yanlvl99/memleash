@@ -48,6 +48,8 @@ fn main() -> memleash::Result<()> {
 }
 ```
 
+Para limitar um processo com mínimo e máximo hard de working set, em vez de só limitar o teto, chame `set_working_set_limits(id, min_mb, max_mb)` com valores escolhidos pelo chamador (`min_mb == max_mb` trava num tamanho específico; o teto efetivo é então `min_mb` mais 16 páginas, porque o Windows exige uma folga fluida entre limites hard) e depois `release(id)` para voltar aos limites soft padrão. O mínimo hard protege contra o gerenciador de memória aparando sob pressão e o máximo hard limita o crescimento, mas um `empty_working_set(id)` explícito continua esvaziando o working set independente do piso — para liberar memória e depois limitar, trime antes e aplique os limites depois. Aplicar os limites não traz página de volta: um working set já abaixo de `min_mb` continua abaixo até o processo tocar páginas de novo. Mínimos são alocados por ordem de chegada, então aplicar o mesmo piso em todos os processos de um role multiplica a reserva. São limites do working set, não a faixa de cap permitida no `RoleConfig`.
+
 Para apps fora do padrão Chromium, monte um perfil próprio com [`AppProfile::builder`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.builder) ([`MatchRule`](https://yanlvl99.github.io/memleash/memleash/enum.MatchRule.html), [`SubLabelRule`](https://yanlvl99.github.io/memleash/memleash/enum.SubLabelRule.html), [`RoleConfig`](https://yanlvl99.github.io/memleash/memleash/struct.RoleConfig.html)) ou use [`AppProfile::single`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.single) para apps de processo único.
 
 ## Crates do workspace
@@ -55,7 +57,7 @@ Para apps fora do padrão Chromium, monte um perfil próprio com [`AppProfile::b
 | Crate | O que faz |
 | --- | --- |
 | [`memleash`](https://yanlvl99.github.io/memleash/memleash/index.html) | Re-exporta `memleash-win32` e `memleash-profiles`; adiciona [`scan()`](https://yanlvl99.github.io/memleash/memleash/fn.scan.html), [`AppSnapshot`](https://yanlvl99.github.io/memleash/memleash/struct.AppSnapshot.html) e ações em lote (`cap_all`, `empty_all`, `release_all`). |
-| [`memleash-win32`](https://yanlvl99.github.io/memleash/memleash_win32/index.html) | Chamadas Win32/WDK/COM: `cap`, `empty_working_set`, `release`, `inspect`, `command_line`, `find_by_name`, `window_state`, `active_audio_pids`, `system_memory`, [`MemoryWatcher`](https://yanlvl99.github.io/memleash/memleash/struct.MemoryWatcher.html). |
+| [`memleash-win32`](https://yanlvl99.github.io/memleash/memleash_win32/index.html) | Chamadas Win32/WDK/COM: `cap`, `set_working_set_limits`, `empty_working_set`, `release`, `inspect`, `command_line`, `find_by_name`, `window_state`, `active_audio_pids`, `system_memory`, [`MemoryWatcher`](https://yanlvl99.github.io/memleash/memleash/struct.MemoryWatcher.html). |
 | [`memleash-profiles`](https://yanlvl99.github.io/memleash/memleash_profiles/index.html) | Classificação por role, sub-identidades por flag (`Renderer:#6`, `Utility:network`) e presets de [`AppProfile`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html). Sem dependência de Win32. |
 
 ## Exemplos
