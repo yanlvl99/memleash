@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-    QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+    QUOTA_LIMITS_HARDWS_MIN_DISABLE, SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -147,20 +147,28 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
     }
     let max_bytes = crate::utils::mb_to_bytes(max_mb as usize);
     let min_bytes = (MIN_HARD_CAP_PAGES * page_size()).min(max_bytes);
+    set_working_set(
+        target,
+        min_bytes,
+        max_bytes,
+        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    )
+}
+
+fn set_working_set(
+    target: ProcessId,
+    min_bytes: usize,
+    max_bytes: usize,
+    flags: SETPROCESSWORKINGSETSIZEEX_FLAGS,
+) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe {
-        SetProcessWorkingSetSizeEx(
-            handle.0,
-            min_bytes,
-            max_bytes,
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-        )
-    }
-    .map_err(|source| Error::Win32 {
-        operation: "SetProcessWorkingSetSizeEx",
-        source,
-    })?;
+    unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }.map_err(
+        |source| Error::Win32 {
+            operation: "SetProcessWorkingSetSizeEx",
+            source,
+        },
+    )?;
     Ok(())
 }
 
@@ -172,23 +180,12 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 /// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
 pub fn release(target: ProcessId) -> Result<()> {
     let page = page_size();
-    let min_bytes = DEFAULT_MIN_PAGES * page;
-    let max_bytes = DEFAULT_MAX_PAGES * page;
-    let handle =
-        ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe {
-        SetProcessWorkingSetSizeEx(
-            handle.0,
-            min_bytes,
-            max_bytes,
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-        )
-    }
-    .map_err(|source| Error::Win32 {
-        operation: "SetProcessWorkingSetSizeEx",
-        source,
-    })?;
-    Ok(())
+    set_working_set(
+        target,
+        DEFAULT_MIN_PAGES * page,
+        DEFAULT_MAX_PAGES * page,
+        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+    )
 }
 
 /// Reads working-set size, page faults, and cumulative CPU time in a single handle open.
