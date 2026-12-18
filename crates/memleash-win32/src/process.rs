@@ -435,8 +435,48 @@ mod tests {
     #[test]
     fn inspect_and_command_line_read_current_process() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
-        let metrics = inspect(me).expect("inspect current process");
+        let page = page_size();
+        let mut buf = vec![1u8; crate::utils::mb_to_bytes(32)];
+
+        // The cap test trims this same process in parallel, so re-touch and
+        // retry until the private pages are resident again instead of
+        // asserting on a single racy sample.
+        let mut metrics = inspect(me).expect("inspect current process");
+        for _ in 0..10 {
+            for b in buf.iter_mut().step_by(page) {
+                *b = b.wrapping_add(1);
+            }
+            std::hint::black_box(&buf);
+            metrics = inspect(me).expect("inspect current process");
+            if metrics.private_working_set_mb.is_some_and(|mb| mb >= 8.0) {
+                break;
+            }
+        }
+        drop(buf);
+
         assert!(metrics.working_set_mb > 0.0);
+        let private_ws = metrics
+            .private_working_set_mb
+            .expect("private working set reported on current Windows");
+        let private_commit = metrics
+            .private_mb
+            .expect("private commit reported on current Windows");
+        assert!(
+            private_ws >= 8.0,
+            "expected touched 32 MB private allocation to show in private \
+             working set, got {private_ws:.2} MB"
+        );
+        assert!(
+            private_ws <= metrics.working_set_mb + 1.0,
+            "private working set {private_ws:.2} MB cannot exceed total \
+             working set {:.2} MB",
+            metrics.working_set_mb
+        );
+        assert!(
+            private_commit >= private_ws,
+            "private commit {private_commit:.2} MB cannot be below private \
+             working set {private_ws:.2} MB"
+        );
 
         let cmd = command_line(me).expect("read current command line");
         assert!(!cmd.is_empty());
