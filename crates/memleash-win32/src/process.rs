@@ -460,4 +460,58 @@ mod tests {
             "expected release to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
         );
     }
+
+    // Temporary diagnostic probe, not a gate: CI showed 24/24 MiB with
+    // MIN_ENABLE|MAX_ENABLE returning ERROR_INVALID_PARAMETER. This logs
+    // which limit/flag combinations Windows accepts, via the panic message,
+    // so one CI run discriminates min == max from the flag combination.
+    // Remove once the accepted combination is known.
+    #[test]
+    fn probe_working_set_limit_combinations() {
+        let me = ProcessId::from_pid(std::process::id()).expect("open current process");
+        let mib = 1024 * 1024;
+        let cases = [
+            (
+                "24/24 MIN_ENABLE|MAX_ENABLE",
+                24 * mib,
+                24 * mib,
+                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+            ),
+            (
+                "24/32 MIN_ENABLE|MAX_ENABLE",
+                24 * mib,
+                32 * mib,
+                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+            ),
+            (
+                "24/24 MIN_ENABLE|MAX_DISABLE",
+                24 * mib,
+                24 * mib,
+                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            ),
+            (
+                "24/1024 MIN_ENABLE|MAX_DISABLE",
+                24 * mib,
+                1024 * mib,
+                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            ),
+            (
+                "1/24 MIN_DISABLE|MAX_ENABLE (control)",
+                mib,
+                24 * mib,
+                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+            ),
+        ];
+        let mut report = String::from("working-set limit probe results:");
+        for (label, min_bytes, max_bytes, flags) in cases {
+            let outcome = match set_working_set(me, min_bytes, max_bytes, flags) {
+                Ok(()) => "Ok".to_string(),
+                Err(e) => format!("Err({e:?})"),
+            };
+            report.push_str(&format!("\n  {label}: {outcome}"));
+            let _ = release(me);
+        }
+        let _ = release(me);
+        panic!("{report}");
+    }
 }
