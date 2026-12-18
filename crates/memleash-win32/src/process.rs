@@ -455,6 +455,15 @@ mod tests {
         drop(buf);
 
         assert!(metrics.working_set_mb > 0.0);
+        // Absolute ceiling pins the MiB scale: a wrong divisor (KiB or raw
+        // bytes) would scale all three fields together and pass the
+        // relative asserts below, but blow past this bound.
+        assert!(
+            metrics.working_set_mb < 1024.0,
+            "test process working set {:.2} MB is implausibly large; \
+             unit conversion is likely wrong",
+            metrics.working_set_mb
+        );
         let private_ws = metrics
             .private_working_set_mb
             .expect("private working set reported on current Windows");
