@@ -129,8 +129,19 @@ mod tests {
 
         let found = find_by_name(&name.to_ascii_uppercase()).expect("find_by_name");
         assert!(found.processes.iter().any(|p| p.id.pid == current_pid));
+        assert_eq!(found.skipped, 0);
 
         let missing = find_by_name("__memleash_nonexistent__.exe").expect("find missing");
         assert!(missing.processes.is_empty());
+        assert_eq!(missing.skipped, 0);
+    }
+
+    #[test]
+    fn only_no_more_files_ends_enumeration_without_error() {
+        let end = windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_NO_MORE_FILES.0));
+        assert!(is_no_more_files(&end));
+
+        let denied = windows::core::Error::from_hresult(HRESULT::from_win32(5));
+        assert!(!is_no_more_files(&denied));
     }
 }

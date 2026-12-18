@@ -270,11 +270,13 @@ mod tests {
         assert_eq!(current.identity, "Main");
         assert!(current.command_line.is_some());
         assert!(current.metrics.is_some());
+        assert_eq!(snap.skipped_processes, 0);
 
         let missing_profile =
             AppProfile::single("__memleash_nonexistent__.exe", RoleConfig::new(4, 32));
         let missing = scan(&missing_profile).expect("scan missing exe");
         assert!(missing.processes.is_empty());
+        assert_eq!(missing.skipped_processes, 0);
         assert_eq!(missing.window_state, WindowState::NotFound);
     }
 
