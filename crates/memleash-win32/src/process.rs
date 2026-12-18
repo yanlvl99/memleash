@@ -461,47 +461,50 @@ mod tests {
         );
     }
 
-    // Temporary diagnostic probe, not a gate: CI showed 24/24 MiB with
-    // MIN_ENABLE|MAX_ENABLE returning ERROR_INVALID_PARAMETER. This logs
-    // which limit/flag combinations Windows accepts, via the panic message,
-    // so one CI run discriminates min == max from the flag combination.
-    // Remove once the accepted combination is known.
+    // Temporary diagnostic probe, not a gate: probe 1 showed min == max
+    // with a hard floor returns ERROR_INVALID_PARAMETER while 24/32 MiB
+    // with both hard is accepted. This logs the smallest gap above the
+    // floor Windows accepts, and whether min == max is also rejected
+    // with a soft floor, via the panic message. Remove once known.
     #[test]
     fn probe_working_set_limit_combinations() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let mib = 1024 * 1024;
-        let cases = [
+        let page = page_size();
+        let hard = QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE;
+        let mut cases = Vec::new();
+        for gap_pages in [1, 16, 64, 256, 1024] {
+            cases.push((
+                format!("24MiB/+{gap_pages}p MIN_ENABLE|MAX_ENABLE"),
+                24 * mib,
+                24 * mib + gap_pages * page,
+                hard,
+            ));
+        }
+        for gap_mib in [1, 2, 4] {
+            cases.push((
+                format!("24MiB/+{gap_mib}MiB MIN_ENABLE|MAX_ENABLE"),
+                24 * mib,
+                (24 + gap_mib) * mib,
+                hard,
+            ));
+        }
+        cases.extend([
             (
-                "24/24 MIN_ENABLE|MAX_ENABLE",
+                "24/24 MIN_DISABLE|MAX_ENABLE".to_string(),
                 24 * mib,
-                24 * mib,
-                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-            ),
-            (
-                "24/32 MIN_ENABLE|MAX_ENABLE",
-                24 * mib,
-                32 * mib,
-                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-            ),
-            (
-                "24/24 MIN_ENABLE|MAX_DISABLE",
-                24 * mib,
-                24 * mib,
-                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-            ),
-            (
-                "24/1024 MIN_ENABLE|MAX_DISABLE",
-                24 * mib,
-                1024 * mib,
-                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-            ),
-            (
-                "1/24 MIN_DISABLE|MAX_ENABLE (control)",
-                mib,
                 24 * mib,
                 QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
             ),
-        ];
+            (
+                "24/24 MIN_DISABLE|MAX_DISABLE".to_string(),
+                24 * mib,
+                24 * mib,
+                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            ),
+            ("1/1 MIN_ENABLE|MAX_ENABLE".to_string(), mib, mib, hard),
+            ("1/2 MIN_ENABLE|MAX_ENABLE".to_string(), mib, 2 * mib, hard),
+        ]);
         let mut report = String::from("working-set limit probe results:");
         for (label, min_bytes, max_bytes, flags) in cases {
             let outcome = match set_working_set(me, min_bytes, max_bytes, flags) {
