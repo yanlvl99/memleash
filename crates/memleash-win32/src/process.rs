@@ -163,13 +163,17 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 /// (`QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE`) via
 /// [`SetProcessWorkingSetSizeEx`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex).
 ///
-/// Unlike [`cap`], which only bounds the ceiling, the working set will not fall
-/// below `min_mb` nor exceed `max_mb`; pass `min_mb == max_mb` to pin it to a
-/// specific size — the effective ceiling is then `min_mb` plus 16 pages,
+/// Unlike [`cap`], which only bounds the ceiling, the hard minimum protects
+/// the working set against the memory manager trimming it under pressure,
+/// and the hard maximum bounds its growth; pass `min_mb == max_mb` to pin it
+/// to a specific size — the effective ceiling is then `min_mb` plus 16 pages,
 /// because Windows requires a fluid gap between hard limits and rejects
-/// equal bounds. Applying the limits does not fault pages in: a working set
-/// currently below `min_mb` stays below it until the process touches pages
-/// again. The values are the caller's policy: they are working-set limits, not
+/// equal bounds. An explicit [`empty_working_set`] still empties the working
+/// set regardless of the floor, so to release memory and then bound it,
+/// trim first and apply these limits after; no resident minimum is promised
+/// right after a trim. Applying the limits does not fault pages in: a
+/// working set currently below `min_mb` stays below it until the process
+/// touches pages again. The values are the caller's policy: they are working-set limits, not
 /// the allowed cap range described by `RoleConfig::min_mb`/`max_mb` in
 /// `memleash-profiles`. Windows allocates minimum working sets first-come,
 /// first-served, so a request can be denied when other processes already hold
