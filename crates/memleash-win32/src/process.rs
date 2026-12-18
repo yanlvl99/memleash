@@ -419,16 +419,17 @@ mod tests {
         touch_all(&mut buf, 2);
         let while_capped = working_set_mb(me).expect("ws while capped");
 
-        // Grow back well above the 24 MB floor before judging the trim:
-        // raising a hard minimum does not fault pages back in, so trimming
-        // from the capped size would prove nothing about the floor.
+        // Grow back well above the 24 MB floor, then trim before pinning:
+        // EmptyWorkingSet empties the working set regardless of a hard
+        // floor, so the sequence is trim first, apply limits after.
         release(me).expect("release before limits");
         touch_all(&mut buf, 3);
         let regrown = working_set_mb(me).expect("ws regrown before limits");
 
+        empty_working_set(me).expect("empty_working_set before limits");
+        let trimmed = working_set_mb(me).expect("ws after trim before limits");
+
         set_working_set_limits(me, 24, 24).expect("set_working_set_limits");
-        empty_working_set(me).expect("empty_working_set after limits");
-        let at_floor = working_set_mb(me).expect("ws after trim with limits");
 
         touch_all(&mut buf, 4);
         let while_pinned = working_set_mb(me).expect("ws while pinned");
@@ -457,13 +458,17 @@ mod tests {
              trimming, got {regrown:.2} MB"
         );
         assert!(
-            (18.0..=30.0).contains(&at_floor) && at_floor >= after_trim + 8.0,
-            "expected trim from {regrown:.2} MB to land near the 24 MB floor \
-             (control trim without floor: {after_trim:.2} MB), got {at_floor:.2} MB"
+            trimmed <= 8.0 && trimmed < regrown,
+            "expected trim from {regrown:.2} MB to empty the working set \
+             (control trim: {after_trim:.2} MB), got {trimmed:.2} MB"
         );
+        // Touching the whole 48 MB buffer after pinning must refault up to
+        // near the floor but not past the ceiling: below 18 MB would mean
+        // pages never came back, above 30 MB a broken ceiling.
         assert!(
-            while_pinned <= 30.0,
-            "expected 24 MB hard limits to hold while touching 48 MB, got {while_pinned:.2} MB"
+            (18.0..=30.0).contains(&while_pinned),
+            "expected 24 MB hard limits to hold while touching 48 MB after \
+             trimming to {trimmed:.2} MB, got {while_pinned:.2} MB"
         );
         assert!(
             after_release >= 35.0 && after_release > while_pinned + 10.0,
