@@ -357,6 +357,13 @@ mod tests {
             set_working_set_limits(me, 24, 12),
             Err(Error::InvalidLimit(12))
         ));
+        // Only reachable where usize is 32-bit: on 64-bit targets every
+        // u32 MiB value fits the byte conversion.
+        #[cfg(target_pointer_width = "32")]
+        assert!(matches!(
+            set_working_set_limits(me, u32::MAX, u32::MAX),
+            Err(Error::InvalidLimit(u32::MAX))
+        ));
 
         let stale = ProcessId {
             pid: me.pid,
@@ -376,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_and_hard_floor_hold_and_release_allows_growth() {
+    fn cap_trim_limits_and_release_cycle() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
         let mut buf = vec![1u8; crate::utils::mb_to_bytes(48)];
@@ -398,15 +405,22 @@ mod tests {
         touch_all(&mut buf, 2);
         let while_capped = working_set_mb(me).expect("ws while capped");
 
-        set_working_set_limits(me, 24, 24).expect("set_working_set_limits");
-        empty_working_set(me).expect("empty_working_set after hard floor");
-        let at_floor = working_set_mb(me).expect("ws at hard floor");
-
+        // Grow back well above the 24 MB floor before judging the trim:
+        // raising a hard minimum does not fault pages back in, so trimming
+        // from the capped size would prove nothing about the floor.
+        release(me).expect("release before limits");
         touch_all(&mut buf, 3);
+        let regrown = working_set_mb(me).expect("ws regrown before limits");
+
+        set_working_set_limits(me, 24, 24).expect("set_working_set_limits");
+        empty_working_set(me).expect("empty_working_set after limits");
+        let at_floor = working_set_mb(me).expect("ws after trim with limits");
+
+        touch_all(&mut buf, 4);
         let while_pinned = working_set_mb(me).expect("ws while pinned");
 
         release(me).expect("release");
-        touch_all(&mut buf, 4);
+        touch_all(&mut buf, 5);
         let after_release = working_set_mb(me).expect("ws after release");
 
         drop(buf);
@@ -424,8 +438,14 @@ mod tests {
             "expected 16 MB cap to hold while touching 48 MB, got {while_capped:.2} MB"
         );
         assert!(
-            (18.0..=30.0).contains(&at_floor),
-            "expected trim to stop at the 24 MB hard floor, got {at_floor:.2} MB"
+            regrown >= 35.0,
+            "expected release to regrow WS well above the 24 MB floor before \
+             trimming, got {regrown:.2} MB"
+        );
+        assert!(
+            (18.0..=30.0).contains(&at_floor) && at_floor >= after_trim + 8.0,
+            "expected trim from {regrown:.2} MB to land near the 24 MB floor \
+             (control trim without floor: {after_trim:.2} MB), got {at_floor:.2} MB"
         );
         assert!(
             while_pinned <= 30.0,
