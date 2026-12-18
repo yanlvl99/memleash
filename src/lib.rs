@@ -144,6 +144,10 @@ impl AppSnapshot {
 /// [`AppSnapshot::skipped_processes`] for the caller to judge.
 pub fn scan(profile: &AppProfile) -> Result<AppSnapshot> {
     let discovery = find_by_name(profile.exe_name())?;
+    Ok(scan_discovery(profile, discovery))
+}
+
+fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnapshot {
     let skipped_processes = discovery.skipped;
     let raw_processes = discovery.processes;
     let (audio_pids, audio_available) = match active_audio_pids() {
@@ -178,7 +182,7 @@ pub fn scan(profile: &AppProfile) -> Result<AppSnapshot> {
         });
     }
 
-    Ok(AppSnapshot {
+    AppSnapshot {
         exe_name: profile.exe_name().to_string(),
         window_state: win_state,
         window: main_window,
@@ -186,7 +190,7 @@ pub fn scan(profile: &AppProfile) -> Result<AppSnapshot> {
         audio_available,
         processes,
         skipped_processes,
-    })
+    }
 }
 
 #[cfg(test)]

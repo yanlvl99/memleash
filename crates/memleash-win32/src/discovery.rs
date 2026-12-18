@@ -47,6 +47,30 @@ fn is_no_more_files(error: &windows::core::Error) -> bool {
     error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0)
 }
 
+/// Accumulates enumerated `(exe_name, pid, parent_pid)` entries into a
+/// [`ProcessDiscovery`], reading identity only for entries matching `exe_name`.
+fn collect_discovery<I, F>(entries: I, exe_name: &str, mut identify: F) -> ProcessDiscovery
+where
+    I: IntoIterator<Item = (String, u32, u32)>,
+    F: FnMut(u32) -> Result<ProcessId>,
+{
+    let mut processes = Vec::new();
+    let mut skipped = 0;
+    for (name, pid, parent_pid) in entries {
+        if name.eq_ignore_ascii_case(exe_name) {
+            match identify(pid) {
+                Ok(id) => processes.push(ProcessInfo {
+                    id,
+                    parent_pid,
+                    exe_name: name,
+                }),
+                Err(_) => skipped += 1,
+            }
+        }
+    }
+    ProcessDiscovery { processes, skipped }
+}
+
 /// Enumerates running processes whose executable file name matches `exe_name` (ASCII case-insensitive).
 ///
 /// Matching processes that exit or deny `PROCESS_QUERY_INFORMATION` during enumeration are
@@ -84,20 +108,13 @@ pub fn find_by_name(exe_name: &str) -> Result<ProcessDiscovery> {
         });
     }
 
-    let mut processes = Vec::new();
-    let mut skipped = 0;
+    let mut entries = Vec::new();
     loop {
-        let name = wide_to_string(&entry.szExeFile);
-        if name.eq_ignore_ascii_case(exe_name) {
-            match ProcessId::from_pid(entry.th32ProcessID) {
-                Ok(id) => processes.push(ProcessInfo {
-                    id,
-                    parent_pid: entry.th32ParentProcessID,
-                    exe_name: name,
-                }),
-                Err(_) => skipped += 1,
-            }
-        }
+        entries.push((
+            wide_to_string(&entry.szExeFile),
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+        ));
         match unsafe { Process32NextW(snapshot.0, &mut entry) } {
             Ok(()) => {}
             Err(source) if is_no_more_files(&source) => break,
@@ -110,7 +127,7 @@ pub fn find_by_name(exe_name: &str) -> Result<ProcessDiscovery> {
         }
     }
 
-    Ok(ProcessDiscovery { processes, skipped })
+    Ok(collect_discovery(entries, exe_name, ProcessId::from_pid))
 }
 
 #[cfg(test)]
