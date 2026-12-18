@@ -4,10 +4,11 @@
 use crate::error::{Error, Result};
 use crate::process::ProcessId;
 use crate::utils::wide_to_string;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::core::HRESULT;
 
 struct SnapshotHandle(HANDLE);
 
@@ -28,14 +29,35 @@ pub struct ProcessInfo {
     pub exe_name: String,
 }
 
+/// Result of [`find_by_name`]: the readable matching processes plus how many matching
+/// entries could not be read, so callers can tell a complete enumeration from a partial one.
+#[derive(Debug, Clone)]
+pub struct ProcessDiscovery {
+    /// Matching processes whose identity (PID + creation timestamp) was verified.
+    pub processes: Vec<ProcessInfo>,
+    /// Matching entries skipped because their identity could not be read — the process
+    /// exited during enumeration or denied `PROCESS_QUERY_INFORMATION`. Non-matching
+    /// entries are never opened and never counted. Zero means the enumeration is complete;
+    /// `processes` empty with `skipped > 0` means the app may be running but unreadable,
+    /// unlike both zero, which means it is not running.
+    pub skipped: usize,
+}
+
+fn is_no_more_files(error: &windows::core::Error) -> bool {
+    error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0)
+}
+
 /// Enumerates running processes whose executable file name matches `exe_name` (ASCII case-insensitive).
 ///
-/// Processes that exit or deny `PROCESS_QUERY_INFORMATION` during enumeration are skipped.
+/// Matching processes that exit or deny `PROCESS_QUERY_INFORMATION` during enumeration are
+/// counted in [`ProcessDiscovery::skipped`] instead of silently dropped.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Win32`] if `CreateToolhelp32Snapshot` fails.
-pub fn find_by_name(exe_name: &str) -> Result<Vec<ProcessInfo>> {
+/// Returns [`Error::Win32`] if the process snapshot cannot be taken or enumeration fails.
+/// An enumeration that ends because there are no more entries is not an error: it returns
+/// whatever was found, possibly nothing.
+pub fn find_by_name(exe_name: &str) -> Result<ProcessDiscovery> {
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|source| {
         Error::Win32 {
             operation: "CreateToolhelp32Snapshot",
@@ -49,28 +71,46 @@ pub fn find_by_name(exe_name: &str) -> Result<Vec<ProcessInfo>> {
         ..Default::default()
     };
 
-    if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_err() {
-        return Ok(Vec::new());
-    }
-
-    let mut results = Vec::new();
-    loop {
-        let name = wide_to_string(&entry.szExeFile);
-        if name.eq_ignore_ascii_case(exe_name)
-            && let Ok(id) = ProcessId::from_pid(entry.th32ProcessID)
-        {
-            results.push(ProcessInfo {
-                id,
-                parent_pid: entry.th32ParentProcessID,
-                exe_name: name,
+    if let Err(source) = unsafe { Process32FirstW(snapshot.0, &mut entry) } {
+        if is_no_more_files(&source) {
+            return Ok(ProcessDiscovery {
+                processes: Vec::new(),
+                skipped: 0,
             });
         }
-        if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
-            break;
+        return Err(Error::Win32 {
+            operation: "Process32FirstW",
+            source,
+        });
+    }
+
+    let mut processes = Vec::new();
+    let mut skipped = 0;
+    loop {
+        let name = wide_to_string(&entry.szExeFile);
+        if name.eq_ignore_ascii_case(exe_name) {
+            match ProcessId::from_pid(entry.th32ProcessID) {
+                Ok(id) => processes.push(ProcessInfo {
+                    id,
+                    parent_pid: entry.th32ParentProcessID,
+                    exe_name: name,
+                }),
+                Err(_) => skipped += 1,
+            }
+        }
+        match unsafe { Process32NextW(snapshot.0, &mut entry) } {
+            Ok(()) => {}
+            Err(source) if is_no_more_files(&source) => break,
+            Err(source) => {
+                return Err(Error::Win32 {
+                    operation: "Process32NextW",
+                    source,
+                });
+            }
         }
     }
 
-    Ok(results)
+    Ok(ProcessDiscovery { processes, skipped })
 }
 
 #[cfg(test)]
@@ -88,9 +128,9 @@ mod tests {
         let current_pid = std::process::id();
 
         let found = find_by_name(&name.to_ascii_uppercase()).expect("find_by_name");
-        assert!(found.iter().any(|p| p.id.pid == current_pid));
+        assert!(found.processes.iter().any(|p| p.id.pid == current_pid));
 
         let missing = find_by_name("__memleash_nonexistent__.exe").expect("find missing");
-        assert!(missing.is_empty());
+        assert!(missing.processes.is_empty());
     }
 }

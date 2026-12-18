@@ -15,7 +15,7 @@ pub mod utils;
 pub mod window;
 
 pub use audio::active_audio_pids;
-pub use discovery::{ProcessInfo, find_by_name};
+pub use discovery::{ProcessDiscovery, ProcessInfo, find_by_name};
 pub use error::{Error, Result};
 pub use memory::{MemoryAvailability, MemoryWatcher, SystemMemory, system_memory};
 pub use process::{

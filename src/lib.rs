@@ -16,9 +16,9 @@ pub use memleash_profiles::{
     AppProfile, AppProfileBuilder, Classification, MatchRule, RoleConfig, SubLabelRule,
 };
 pub use memleash_win32::{
-    Error, MemoryAvailability, MemoryWatcher, ProcessId, ProcessInfo, ProcessMetrics, Result,
-    SystemMemory, WindowCandidate, WindowState, active_audio_pids, cap, command_line,
-    empty_working_set, find_by_name, find_windows, foreground_pid, inspect, release,
+    Error, MemoryAvailability, MemoryWatcher, ProcessDiscovery, ProcessId, ProcessInfo,
+    ProcessMetrics, Result, SystemMemory, WindowCandidate, WindowState, active_audio_pids, cap,
+    command_line, empty_working_set, find_by_name, find_windows, foreground_pid, inspect, release,
     set_working_set_limits, system_memory, window_state, working_set_mb,
 };
 
@@ -72,6 +72,12 @@ pub struct AppSnapshot {
     pub audio_available: bool,
     /// Discovered and classified processes.
     pub processes: Vec<ScannedProcess>,
+    /// Matching processes skipped during discovery because their identity could not be
+    /// read (exited mid-scan or denied `PROCESS_QUERY_INFORMATION`). Zero means discovery
+    /// was complete; `processes` empty with `skipped_processes > 0` means the app may be
+    /// running but unreadable, unlike both zero, which means it is not running. Per-process
+    /// read failures after discovery stay visible as `command_line`/`metrics` being `None`.
+    pub skipped_processes: usize,
 }
 
 impl ActionReport {
@@ -133,9 +139,13 @@ impl AppSnapshot {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Win32`] if [`find_by_name`] fails to take the process snapshot.
+/// Returns [`Error::Win32`] if [`find_by_name`] cannot take or walk the process snapshot.
+/// A partial discovery is not an error: unreadable matching processes are counted in
+/// [`AppSnapshot::skipped_processes`] for the caller to judge.
 pub fn scan(profile: &AppProfile) -> Result<AppSnapshot> {
-    let raw_processes = find_by_name(profile.exe_name())?;
+    let discovery = find_by_name(profile.exe_name())?;
+    let skipped_processes = discovery.skipped;
+    let raw_processes = discovery.processes;
     let (audio_pids, audio_available) = match active_audio_pids() {
         Ok(pids) => (pids, true),
         Err(_) => (HashSet::new(), false),
@@ -175,6 +185,7 @@ pub fn scan(profile: &AppProfile) -> Result<AppSnapshot> {
         active_audio_pids: audio_pids,
         audio_available,
         processes,
+        skipped_processes,
     })
 }
 
@@ -228,6 +239,7 @@ mod tests {
                 fake_scanned(stale, RoleConfig::new(4, 32)),
                 fake_scanned(me, RoleConfig::new(4, 32)),
             ],
+            skipped_processes: 0,
         };
 
         let report = snap.empty_all();
@@ -288,6 +300,7 @@ mod tests {
                 fake_scanned(me, RoleConfig::new(4, 32).unmanaged()),
                 fake_scanned(me, RoleConfig::new(4, 32).with_initial_mb(16)),
             ],
+            skipped_processes: 0,
         };
 
         touch_all(&mut buf, 1);
