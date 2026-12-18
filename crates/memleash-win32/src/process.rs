@@ -349,6 +349,14 @@ mod tests {
     fn rejects_zero_limit_and_reused_pid() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         assert!(matches!(cap(me, 0), Err(Error::InvalidLimit(0))));
+        assert!(matches!(
+            set_working_set_limits(me, 0, 24),
+            Err(Error::InvalidLimit(0))
+        ));
+        assert!(matches!(
+            set_working_set_limits(me, 24, 12),
+            Err(Error::InvalidLimit(12))
+        ));
 
         let stale = ProcessId {
             pid: me.pid,
@@ -368,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_enforces_ceiling_and_release_allows_growth() {
+    fn cap_and_hard_floor_hold_and_release_allows_growth() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
         let mut buf = vec![1u8; crate::utils::mb_to_bytes(48)];
@@ -390,8 +398,15 @@ mod tests {
         touch_all(&mut buf, 2);
         let while_capped = working_set_mb(me).expect("ws while capped");
 
-        release(me).expect("release");
+        set_working_set_limits(me, 24, 24).expect("set_working_set_limits");
+        empty_working_set(me).expect("empty_working_set after hard floor");
+        let at_floor = working_set_mb(me).expect("ws at hard floor");
+
         touch_all(&mut buf, 3);
+        let while_pinned = working_set_mb(me).expect("ws while pinned");
+
+        release(me).expect("release");
+        touch_all(&mut buf, 4);
         let after_release = working_set_mb(me).expect("ws after release");
 
         drop(buf);
@@ -409,7 +424,15 @@ mod tests {
             "expected 16 MB cap to hold while touching 48 MB, got {while_capped:.2} MB"
         );
         assert!(
-            after_release >= 35.0 && after_release > while_capped + 15.0,
+            (18.0..=30.0).contains(&at_floor),
+            "expected trim to stop at the 24 MB hard floor, got {at_floor:.2} MB"
+        );
+        assert!(
+            while_pinned <= 30.0,
+            "expected 24 MB hard limits to hold while touching 48 MB, got {while_pinned:.2} MB"
+        );
+        assert!(
+            after_release >= 35.0 && after_release > while_pinned + 10.0,
             "expected release to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
         );
     }
