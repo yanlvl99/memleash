@@ -48,7 +48,7 @@ fn main() -> memleash::Result<()> {
 }
 ```
 
-Para manter um processo dentro de uma faixa hard de working set, em vez de só limitar o teto, chame `set_working_set_limits(id, min_mb, max_mb)` com valores escolhidos pelo chamador (`min_mb == max_mb` trava num tamanho específico) e depois `release(id)` para voltar aos limites soft padrão. São limites do working set, não a faixa de cap permitida no `RoleConfig`.
+Para limitar um processo com mínimo e máximo hard de working set, em vez de só limitar o teto, chame `set_working_set_limits(id, min_mb, max_mb)` com valores escolhidos pelo chamador (`min_mb == max_mb` trava num tamanho específico) e depois `release(id)` para voltar aos limites soft padrão. O working set não cai abaixo de `min_mb` nem passa de `max_mb`, mas aplicar os limites não traz página de volta: um working set já abaixo de `min_mb` continua abaixo até o processo tocar páginas de novo. Mínimos são alocados por ordem de chegada, então aplicar o mesmo piso em todos os processos de um role multiplica a reserva. São limites do working set, não a faixa de cap permitida no `RoleConfig`.
 
 Para apps fora do padrão Chromium, monte um perfil próprio com [`AppProfile::builder`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.builder) ([`MatchRule`](https://yanlvl99.github.io/memleash/memleash/enum.MatchRule.html), [`SubLabelRule`](https://yanlvl99.github.io/memleash/memleash/enum.SubLabelRule.html), [`RoleConfig`](https://yanlvl99.github.io/memleash/memleash/struct.RoleConfig.html)) ou use [`AppProfile::single`](https://yanlvl99.github.io/memleash/memleash/struct.AppProfile.html#method.single) para apps de processo único.
 
