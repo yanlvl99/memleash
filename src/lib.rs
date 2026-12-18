@@ -285,6 +285,20 @@ mod tests {
     }
 
     #[test]
+    fn scan_discovery_carries_skipped_count_into_snapshot() {
+        let profile = AppProfile::single("spotify.exe", RoleConfig::new(4, 32));
+        let discovery = ProcessDiscovery {
+            processes: Vec::new(),
+            skipped: 2,
+        };
+
+        let snap = scan_discovery(&profile, discovery);
+
+        assert!(snap.processes.is_empty());
+        assert_eq!(snap.skipped_processes, 2);
+    }
+
+    #[test]
     fn snapshot_cap_all_and_release_all_enforce_and_restore_limits() {
         let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
         let mut buf = vec![1u8; win32::utils::mb_to_bytes(48)];

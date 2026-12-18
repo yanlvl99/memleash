@@ -154,6 +154,29 @@ mod tests {
     }
 
     #[test]
+    fn collect_discovery_counts_only_unreadable_matches() {
+        let entries = vec![
+            ("Spotify.exe".to_string(), 10, 1),
+            ("spotify.EXE".to_string(), 11, 1),
+            ("other.exe".to_string(), 12, 1),
+        ];
+
+        let discovery = collect_discovery(entries, "SPOTIFY.exe", |pid| match pid {
+            10 => Ok(ProcessId {
+                pid,
+                creation_time: 42,
+            }),
+            11 => Err(Error::InvalidLimit(pid)),
+            _ => panic!("identity read for non-matching pid {pid}"),
+        });
+
+        assert_eq!(discovery.processes.len(), 1);
+        assert_eq!(discovery.processes[0].id.pid, 10);
+        assert_eq!(discovery.processes[0].parent_pid, 1);
+        assert_eq!(discovery.skipped, 1);
+    }
+
+    #[test]
     fn only_no_more_files_ends_enumeration_without_error() {
         let end = windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_NO_MORE_FILES.0));
         assert!(is_no_more_files(&end));
