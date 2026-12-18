@@ -20,7 +20,7 @@ pub use error::{Error, Result};
 pub use memory::{MemoryAvailability, MemoryWatcher, SystemMemory, system_memory};
 pub use process::{
     ProcessId, ProcessMetrics, cap, command_line, empty_working_set, inspect, release,
-    working_set_mb,
+    set_working_set_limits, working_set_mb,
 };
 pub use window::{
     WindowCandidate, WindowState, classify_windows, find_windows, foreground_pid, window_state,

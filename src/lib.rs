@@ -18,8 +18,8 @@ pub use memleash_profiles::{
 pub use memleash_win32::{
     Error, MemoryAvailability, MemoryWatcher, ProcessId, ProcessInfo, ProcessMetrics, Result,
     SystemMemory, WindowCandidate, WindowState, active_audio_pids, cap, command_line,
-    empty_working_set, find_by_name, find_windows, foreground_pid, inspect, release, system_memory,
-    window_state, working_set_mb,
+    empty_working_set, find_by_name, find_windows, foreground_pid, inspect, release,
+    set_working_set_limits, system_memory, window_state, working_set_mb,
 };
 
 /// A single running process classified against an [`AppProfile`] during [`scan`].

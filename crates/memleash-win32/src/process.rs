@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-    QUOTA_LIMITS_HARDWS_MIN_DISABLE, SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    QUOTA_LIMITS_HARDWS_MIN_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -152,6 +153,45 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
         min_bytes,
         max_bytes,
         QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    )
+}
+
+/// Applies hard minimum and maximum working-set limits of `min_mb` and `max_mb` MiB
+/// (`QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE`) via
+/// [`SetProcessWorkingSetSizeEx`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex).
+///
+/// Unlike [`cap`], which only bounds the ceiling, the working set is kept inside the
+/// `min_mb..=max_mb` band; pass `min_mb == max_mb` to pin it to a specific size.
+/// The values are the caller's policy: they are working-set limits, not the allowed
+/// cap range described by `RoleConfig::min_mb`/`max_mb` in `memleash-profiles`.
+/// Windows allocates minimum working sets first-come, first-served, so a request can
+/// be denied when other processes already hold the allowance; that denial is returned
+/// as [`Error::Win32`], never clamped silently. Use [`release`] to return to the
+/// Windows default soft limits.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidLimit`] if `min_mb == 0`, if `max_mb < min_mb`, or if a
+/// value overflows the byte conversion, or [`Error::OpenProcess`],
+/// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
+pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Result<()> {
+    if min_mb == 0 {
+        return Err(Error::InvalidLimit(min_mb));
+    }
+    if max_mb < min_mb {
+        return Err(Error::InvalidLimit(max_mb));
+    }
+    let min_bytes = (min_mb as usize)
+        .checked_mul(1024 * 1024)
+        .ok_or(Error::InvalidLimit(min_mb))?;
+    let max_bytes = (max_mb as usize)
+        .checked_mul(1024 * 1024)
+        .ok_or(Error::InvalidLimit(max_mb))?;
+    set_working_set(
+        target,
+        min_bytes,
+        max_bytes,
+        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
     )
 }
 
