@@ -15,11 +15,12 @@ use windows::core::BOOL;
 /// Resolved visibility state of an application's top-level windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowState {
-    /// One of the application's processes owns the current foreground window.
+    /// One of the application's processes owns the current foreground window,
+    /// and at least one of its windows is on screen.
     Foreground,
     /// At least one non-minimized, non-cloaked window is visible behind other windows.
     BackgroundVisible,
-    /// A visible window is minimized on the taskbar (`IsIconic`).
+    /// A window is minimized (`IsIconic`), whether or not it is on screen.
     Minimized,
     /// Windows exist for the process, but none are visible on screen (for example, hidden to tray or cloaked).
     Hidden,
@@ -154,37 +155,51 @@ pub fn find_windows(pids: &[u32]) -> Vec<WindowCandidate> {
     scan.found
 }
 
+/// The window that best represents the application: the largest one on
+/// screen, then the largest minimized one, then the largest remaining one.
+fn largest_window(candidates: &[WindowCandidate]) -> Option<&WindowCandidate> {
+    candidates
+        .iter()
+        .filter(|w| w.on_screen && !w.iconic)
+        .max_by_key(|w| w.area)
+        .or_else(|| {
+            candidates
+                .iter()
+                .filter(|w| w.iconic)
+                .max_by_key(|w| w.area)
+        })
+        .or_else(|| candidates.iter().max_by_key(|w| w.area))
+}
+
 /// Derives a [`WindowState`] and representative window from `candidates` and `is_foreground`.
 ///
-/// `Minimized` requires `on_screen && iconic` so tray-hidden windows that retain `WS_MINIMIZE`
-/// classify as [`WindowState::Hidden`].
+/// [`WindowState::Foreground`] additionally requires a window on screen: after
+/// a tray hide the shell can hand focus to a leftover window of the same
+/// process, and trusting the process id alone would keep reporting
+/// foreground. [`WindowState::Minimized`] accepts an iconic window that is
+/// off screen; a tray-hidden window is not iconic and classifies as
+/// [`WindowState::Hidden`].
 pub fn classify_windows(
     candidates: &[WindowCandidate],
     is_foreground: bool,
 ) -> (WindowState, Option<&WindowCandidate>) {
-    let best_visible = candidates
-        .iter()
-        .filter(|w| w.on_screen && !w.iconic && w.area > 0)
-        .max_by_key(|w| w.area);
-
-    if is_foreground {
-        let rep = best_visible.or_else(|| candidates.iter().max_by_key(|w| w.area));
+    if candidates.is_empty() {
+        return (WindowState::NotFound, None);
+    }
+    let rep = largest_window(candidates);
+    if is_foreground && candidates.iter().any(|w| w.on_screen) {
         return (WindowState::Foreground, rep);
     }
-
-    if let Some(win) = best_visible {
-        return (WindowState::BackgroundVisible, Some(win));
+    if candidates
+        .iter()
+        .any(|w| w.on_screen && !w.iconic && w.area > 0)
+    {
+        return (WindowState::BackgroundVisible, rep);
     }
-
-    if let Some(win) = candidates.iter().find(|w| w.on_screen && w.iconic) {
-        return (WindowState::Minimized, Some(win));
+    if candidates.iter().any(|w| w.iconic) {
+        return (WindowState::Minimized, rep);
     }
-
-    if let Some(win) = candidates.iter().max_by_key(|w| w.area) {
-        return (WindowState::Hidden, Some(win));
-    }
-
-    (WindowState::NotFound, None)
+    (WindowState::Hidden, rep)
 }
 
 /// Checks foreground ownership and enumerates `pids` to return the live [`WindowState`]
@@ -230,9 +245,12 @@ mod tests {
             WindowState::Minimized
         );
 
-        // Tray-hidden windows can keep WS_MINIMIZE while on_screen is false.
-        let tray_hidden = [win(4, false, true, 0)];
-        assert_eq!(classify_windows(&tray_hidden, false).0, WindowState::Hidden);
+        // An iconic window counts as minimized even off screen.
+        let iconic_off_screen = [win(4, false, true, 0)];
+        assert_eq!(
+            classify_windows(&iconic_off_screen, false).0,
+            WindowState::Minimized
+        );
     }
 
     struct TestWindow(HWND);
@@ -317,7 +335,8 @@ mod tests {
         assert!(cand.iconic);
         assert_eq!(classify_windows(&found, false).0, WindowState::Minimized);
 
-        // Hiding a minimized window mirrors tray-hidden apps (SW_HIDE while WS_MINIMIZE stays set).
+        // Hiding a visible window mirrors tray-hidden apps.
+        window.show(SW_SHOWNOACTIVATE);
         window.show(SW_HIDE);
         let found = find_windows(&[pid]);
         let cand = found
@@ -325,6 +344,7 @@ mod tests {
             .find(|c| c.hwnd == hwnd)
             .expect("hidden window should still be enumerated");
         assert!(!cand.on_screen);
+        assert!(!cand.iconic);
         assert_eq!(window_state(&[pid]).0, WindowState::Hidden);
 
         drop(window);
