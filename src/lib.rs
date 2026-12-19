@@ -16,10 +16,11 @@ pub use memleash_profiles::{
     AppProfile, AppProfileBuilder, Classification, MatchRule, RoleConfig, SubLabelRule,
 };
 pub use memleash_win32::{
-    Error, MemoryAvailability, MemoryWatcher, ProcessDiscovery, ProcessId, ProcessInfo,
-    ProcessMetrics, Result, SystemMemory, WindowCandidate, WindowState, active_audio_pids, cap,
-    command_line, empty_working_set, find_by_name, find_windows, foreground_pid, inspect, release,
-    set_working_set_limits, system_memory, window_state, working_set_mb,
+    Error, MemoryAvailability, MemoryWatcher, PinOutcome, PinTrim, ProcessDiscovery, ProcessId,
+    ProcessInfo, ProcessMetrics, Result, SystemMemory, WindowCandidate, WindowState,
+    active_audio_pids, cap, command_line, empty_working_set, find_by_name, find_windows,
+    foreground_pid, inspect, pin_working_set, release, set_working_set_limits, system_memory,
+    window_state, working_set_mb,
 };
 
 /// A single running process classified against an [`AppProfile`] during [`scan`].

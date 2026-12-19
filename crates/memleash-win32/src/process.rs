@@ -194,6 +194,20 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 /// value overflows the byte conversion, or [`Error::OpenProcess`],
 /// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
 pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Result<()> {
+    let (min_bytes, max_bytes) = hard_limit_bytes(min_mb, max_mb)?;
+    set_working_set(
+        target,
+        min_bytes,
+        max_bytes,
+        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    )
+}
+
+/// Validates hard limits and converts them to bytes, adding the fluid
+/// gap to the ceiling when `min_mb == max_mb`. Shared by
+/// [`set_working_set_limits`] and the pre-trim check in `pin_sequence`,
+/// so both reject exactly the same values.
+fn hard_limit_bytes(min_mb: u32, max_mb: u32) -> Result<(usize, usize)> {
     if min_mb == 0 {
         return Err(Error::InvalidLimit(min_mb));
     }
@@ -211,12 +225,92 @@ pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Re
             .checked_add(HARD_LIMIT_GAP_PAGES * page_size())
             .ok_or(Error::InvalidLimit(max_mb))?;
     }
-    set_working_set(
-        target,
-        min_bytes,
-        max_bytes,
-        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    Ok((min_bytes, max_bytes))
+}
+
+/// What the optional trim step of [`pin_working_set`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinTrim {
+    /// No trim was requested, so none ran.
+    NotRequested,
+    /// The working set was emptied before the limit was applied.
+    Trimmed,
+    /// The trim was requested but failed; the limit was still applied.
+    TrimFailed,
+}
+
+/// Outcome of [`pin_working_set`].
+#[derive(Debug)]
+pub struct PinOutcome {
+    /// What the optional trim step did.
+    pub trim: PinTrim,
+    /// Why pinning was refused, when the fallback had to be used; `None`
+    /// when the hard floor and ceiling were pinned at the chosen value.
+    pub pin_error: Option<Error>,
+}
+
+/// Pins `target`'s working set to `limit_mb` MiB: optional trim first, then
+/// hard floor and ceiling at the same value via [`set_working_set_limits`],
+/// then a ceiling-only [`cap`] fallback if pinning is refused.
+///
+/// The order is load-bearing. [`empty_working_set`] ignores a hard floor, so
+/// trimming after pinning would empty the process anyway; trimming first
+/// releases the pages and the pinned limits then bound how far the working
+/// set grows back. Windows can also refuse the hard-floor reservation
+/// itself, in which case the fallback keeps the process limited by the
+/// ceiling alone instead of leaving it unlimited. The fallback only runs
+/// when pinning fails with [`Error::Win32`]; an error that would fail the
+/// fallback identically ([`Error::PidReused`], [`Error::InvalidLimit`],
+/// [`Error::OpenProcess`]) surfaces directly instead of being masked by a
+/// second failure. A fallback failure is returned as the error; a trim
+/// failure is not, and is reported in [`PinOutcome::trim`]. Use [`release`]
+/// to return to the Windows default soft limits.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidLimit`] if `limit_mb == 0`, or [`Error::OpenProcess`],
+/// [`Error::PidReused`], or [`Error::Win32`] when pinning and any fallback fail.
+pub fn pin_working_set(target: ProcessId, limit_mb: u32, trim_first: bool) -> Result<PinOutcome> {
+    pin_sequence(
+        limit_mb,
+        trim_first,
+        || empty_working_set(target),
+        || set_working_set_limits(target, limit_mb, limit_mb),
+        || cap(target, limit_mb),
     )
+}
+
+fn pin_sequence(
+    limit_mb: u32,
+    trim_first: bool,
+    trim: impl FnOnce() -> Result<()>,
+    pin: impl FnOnce() -> Result<()>,
+    ceiling_fallback: impl FnOnce() -> Result<()>,
+) -> Result<PinOutcome> {
+    // Validate before any mutation: an invalid limit must not trim first
+    // and only then fail. Same helper the pin step itself runs.
+    hard_limit_bytes(limit_mb, limit_mb)?;
+    let trim = if !trim_first {
+        PinTrim::NotRequested
+    } else if trim().is_ok() {
+        PinTrim::Trimmed
+    } else {
+        PinTrim::TrimFailed
+    };
+    match pin() {
+        Ok(()) => Ok(PinOutcome {
+            trim,
+            pin_error: None,
+        }),
+        Err(pin_error) if !matches!(pin_error, Error::Win32 { .. }) => Err(pin_error),
+        Err(pin_error) => {
+            ceiling_fallback()?;
+            Ok(PinOutcome {
+                trim,
+                pin_error: Some(pin_error),
+            })
+        }
+    }
 }
 
 fn set_working_set(
@@ -425,11 +519,206 @@ mod tests {
             Err(Error::InvalidLimit(u32::MAX))
         ));
 
+        assert!(matches!(
+            pin_working_set(me, 0, false),
+            Err(Error::InvalidLimit(0))
+        ));
+        assert!(matches!(
+            pin_working_set(me, 0, true),
+            Err(Error::InvalidLimit(0))
+        ));
+
         let stale = ProcessId {
             pid: me.pid,
             creation_time: 0,
         };
         assert!(matches!(release(stale), Err(Error::PidReused { .. })));
+        assert!(matches!(
+            pin_working_set(stale, 24, false),
+            Err(Error::PidReused { .. })
+        ));
+    }
+
+    fn win32_error() -> Error {
+        Error::Win32 {
+            operation: "SetProcessWorkingSetSizeEx",
+            source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8007_0005_u32 as i32,
+            )),
+        }
+    }
+
+    #[test]
+    fn pin_sequence_trims_before_pinning() {
+        // The order is the point: emptying after pinning would ignore the
+        // hard floor, so the recorded call order must be trim, then pin,
+        // with no fallback when the pin holds.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = pin_sequence(
+            24,
+            true,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect("sequence succeeds");
+        assert_eq!(*calls.borrow(), ["trim", "pin"]);
+        assert_eq!(outcome.trim, PinTrim::Trimmed);
+        assert!(outcome.pin_error.is_none());
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = pin_sequence(
+            24,
+            false,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect("sequence succeeds without trim");
+        assert_eq!(*calls.borrow(), ["pin"]);
+        assert_eq!(outcome.trim, PinTrim::NotRequested);
+        assert!(outcome.pin_error.is_none());
+    }
+
+    #[test]
+    fn pin_sequence_rejects_invalid_limit_before_trimming() {
+        // An invalid limit must fail before any mutation: with trim
+        // requested, neither trim, pin, nor fallback may run.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let error = pin_sequence(
+            0,
+            true,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect_err("zero limit is invalid");
+        assert!(matches!(error, Error::InvalidLimit(0)));
+        assert!(calls.borrow().is_empty());
+
+        // Only reachable where usize is 32-bit: on 64-bit targets every
+        // u32 MiB value fits the byte conversion.
+        #[cfg(target_pointer_width = "32")]
+        {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = pin_sequence(
+                u32::MAX,
+                true,
+                || {
+                    calls.borrow_mut().push("trim");
+                    Ok(())
+                },
+                || Ok(()),
+                || Ok(()),
+            )
+            .expect_err("overflowing limit is invalid");
+            assert!(matches!(error, Error::InvalidLimit(u32::MAX)));
+            assert!(calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn pin_sequence_falls_back_to_ceiling_only_on_win32_pin_error() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = pin_sequence(
+            24,
+            true,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Err(win32_error())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect("fallback keeps the process limited");
+        assert_eq!(*calls.borrow(), ["trim", "pin", "fallback"]);
+        assert!(matches!(outcome.pin_error, Some(Error::Win32 { .. })));
+
+        // Errors the fallback would hit identically surface as themselves;
+        // the fallback never runs.
+        for pin_error in [
+            Error::PidReused {
+                pid: 1,
+                expected: 1,
+                actual: 2,
+            },
+            Error::InvalidLimit(0),
+            Error::OpenProcess {
+                pid: 1,
+                source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x8007_0005_u32 as i32,
+                )),
+            },
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = pin_sequence(
+                24,
+                false,
+                || Ok(()),
+                || Err(pin_error),
+                || {
+                    calls.borrow_mut().push("fallback");
+                    Ok(())
+                },
+            )
+            .expect_err("pin error surfaces directly");
+            assert!(matches!(
+                error,
+                Error::PidReused { .. } | Error::InvalidLimit(0) | Error::OpenProcess { .. }
+            ));
+            assert!(calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn pin_sequence_tolerates_trim_failure_and_surfaces_fallback_failure() {
+        let outcome = pin_sequence(24, true, || Err(win32_error()), || Ok(()), || Ok(()))
+            .expect("trim failure is best-effort");
+        assert_eq!(outcome.trim, PinTrim::TrimFailed);
+        assert!(outcome.pin_error.is_none());
+
+        let error = pin_sequence(
+            24,
+            false,
+            || Ok(()),
+            || Err(win32_error()),
+            || Err(Error::InvalidLimit(0)),
+        )
+        .expect_err("fallback failure surfaces");
+        assert!(matches!(error, Error::InvalidLimit(0)));
     }
 
     #[test]
@@ -533,6 +822,13 @@ mod tests {
         touch_all(&mut buf, 5);
         let after_release = working_set_mb(me).expect("ws after release");
 
+        // The public pin entry point runs the whole sequence live: trim,
+        // then hard floor and ceiling at 24 MB.
+        let pin_outcome = pin_working_set(me, 24, true).expect("pin_working_set");
+        touch_all(&mut buf, 6);
+        let while_pin_fn = working_set_mb(me).expect("ws while pinned via pin_working_set");
+
+        release(me).expect("release after pin_working_set");
         drop(buf);
 
         assert!(
@@ -568,6 +864,16 @@ mod tests {
         assert!(
             after_release >= 35.0 && after_release > while_pinned + 10.0,
             "expected release to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
+        );
+        assert_eq!(pin_outcome.trim, PinTrim::Trimmed);
+        assert!(
+            pin_outcome.pin_error.is_none(),
+            "expected pin_working_set to pin without fallback, got {pin_outcome:?}"
+        );
+        assert!(
+            (18.0..=30.0).contains(&while_pin_fn),
+            "expected pin_working_set(24, trim) to hold while touching 48 MB, \
+             got {while_pin_fn:.2} MB"
         );
     }
 }

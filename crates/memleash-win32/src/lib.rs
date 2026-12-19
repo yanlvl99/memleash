@@ -19,8 +19,8 @@ pub use discovery::{ProcessDiscovery, ProcessInfo, find_by_name};
 pub use error::{Error, Result};
 pub use memory::{MemoryAvailability, MemoryWatcher, SystemMemory, system_memory};
 pub use process::{
-    ProcessId, ProcessMetrics, cap, command_line, empty_working_set, inspect, release,
-    set_working_set_limits, working_set_mb,
+    PinOutcome, PinTrim, ProcessId, ProcessMetrics, cap, command_line, empty_working_set, inspect,
+    pin_working_set, release, set_working_set_limits, working_set_mb,
 };
 pub use window::{
     WindowCandidate, WindowState, classify_windows, find_windows, foreground_pid, window_state,
