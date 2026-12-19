@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
@@ -496,19 +498,37 @@ pub fn terminate(target: ProcessId, exit_code: u32, wait: Duration) -> Result<bo
     let handle = ProcessHandle::open_verified(target, access)?;
     unsafe { TerminateProcess(handle.0, exit_code) }
         .map_err(|source| Error::from_verified_operation(target.pid, "TerminateProcess", source))?;
-    // `u32::MAX` is `INFINITE` to `WaitForSingleObject`; cap below it so a
-    // huge `wait` still times out instead of blocking forever.
-    let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
-    let outcome = unsafe { WaitForSingleObject(handle.0, wait_ms) };
-    if outcome == WAIT_OBJECT_0 {
-        Ok(true)
-    } else if outcome == WAIT_TIMEOUT {
-        Ok(false)
-    } else {
-        Err(Error::Win32 {
+    let outcome = unsafe { WaitForSingleObject(handle.0, wait_ms(wait)) };
+    match classify_wait(outcome) {
+        Some(exited) => Ok(exited),
+        // `WAIT_FAILED`: report the system error, not the outcome value.
+        None => Err(Error::Win32 {
             operation: "WaitForSingleObject",
-            source: windows::core::Error::from_hresult(windows::core::HRESULT(outcome.0 as i32)),
-        })
+            source: windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                unsafe { GetLastError() }.0,
+            )),
+        }),
+    }
+}
+
+/// `u32::MAX` is `INFINITE` to `WaitForSingleObject`; cap below it so a
+/// huge `wait` — including exactly `u32::MAX` milliseconds — still times
+/// out instead of blocking forever.
+fn wait_ms(wait: Duration) -> u32 {
+    u32::try_from(wait.as_millis())
+        .unwrap_or(u32::MAX)
+        .min(u32::MAX - 1)
+}
+
+/// `Some(true)` when the process exited, `Some(false)` on timeout, `None`
+/// when the wait itself failed.
+fn classify_wait(outcome: windows::Win32::Foundation::WAIT_EVENT) -> Option<bool> {
+    if outcome == WAIT_OBJECT_0 {
+        Some(true)
+    } else if outcome == WAIT_TIMEOUT {
+        Some(false)
+    } else {
+        None
     }
 }
 
