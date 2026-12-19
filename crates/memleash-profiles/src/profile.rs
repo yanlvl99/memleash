@@ -28,8 +28,9 @@ pub struct Classification<'a> {
     /// This is not tree-rootness — an orphan helper whose parent is gone
     /// is a tree root but still carries `--type`, and the principal
     /// holding an audio session classifies as `Audio`, not `Main`, while
-    /// staying principal. An empty or unreadable command line counts as
-    /// principal.
+    /// staying principal. An empty or unreadable command line does not
+    /// count as principal, so an orphan helper whose command line could
+    /// not be read cannot mask a tray-hidden main window.
     pub is_main: bool,
 }
 

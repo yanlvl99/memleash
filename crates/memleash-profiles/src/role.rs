@@ -212,9 +212,13 @@ fn extract_flag_value(cmd: &str, flag: &str) -> Option<String> {
 
 /// `true` when `cmd` carries no `--type` switch: the Chromium principal
 /// process, as opposed to a spawned child type (renderer, GPU, utility),
-/// which always carries one.
+/// which always carries one. An empty or whitespace-only command line —
+/// what an unreadable one degrades to — is not principal: an orphan helper
+/// whose command line could not be read must not join the principal set
+/// and mask a tray-hidden main window. With no principal identified, the
+/// window-state pick falls back to every candidate.
 pub(crate) fn is_principal(cmd: &str) -> bool {
-    flag_occurrences(cmd, "--type").is_empty()
+    !cmd.trim().is_empty() && flag_occurrences(cmd, "--type").is_empty()
 }
 
 #[cfg(test)]
