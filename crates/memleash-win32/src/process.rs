@@ -801,6 +801,52 @@ mod tests {
     }
 
     #[test]
+    fn image_path_reads_verified_process() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let path = image_path(me).expect("image path of current process");
+        let exe = std::env::current_exe().expect("current exe");
+        assert_eq!(
+            path.to_string_lossy().to_lowercase(),
+            exe.to_string_lossy().to_lowercase()
+        );
+
+        let stale = ProcessId {
+            pid: me.pid,
+            creation_time: me.creation_time.wrapping_add(1),
+        };
+        assert!(matches!(image_path(stale), Err(Error::PidReused { .. })));
+    }
+
+    #[test]
+    fn terminate_only_touches_verified_identity() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let target = ProcessId::from_pid(child.id()).expect("child ProcessId");
+
+        // A stale identity must not terminate the process now at that PID.
+        let stale = ProcessId {
+            pid: target.pid,
+            creation_time: target.creation_time.wrapping_add(1),
+        };
+        assert!(matches!(
+            terminate(stale, 1, Duration::from_secs(3)),
+            Err(Error::PidReused { .. })
+        ));
+        assert!(
+            child.try_wait().expect("child status").is_none(),
+            "stale terminate must leave the process running"
+        );
+
+        let exited = terminate(target, 1, Duration::from_secs(3)).expect("terminate child");
+        assert!(exited, "child should exit within the wait");
+        let status = child.wait().expect("reap child");
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
     fn inspect_and_command_line_read_current_process() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
