@@ -2,9 +2,13 @@
 // Copyright (C) 2026 yanlvl99
 
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
@@ -17,8 +21,11 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PEB, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION,
-    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_VM_READ, RTL_USER_PROCESS_PARAMETERS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
+    RTL_USER_PROCESS_PARAMETERS, TerminateProcess, WaitForSingleObject,
 };
+use windows::core::PWSTR;
 
 use crate::error::{Error, Result};
 
@@ -64,7 +71,7 @@ impl ProcessId {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OpenProcess`] if the process cannot be opened, or [`Error::Win32`] if `GetProcessTimes` fails.
+    /// Returns [`Error::ProcessGone`] if the PID does not exist, [`Error::OpenProcess`] if it cannot be opened, or [`Error::Win32`] if `GetProcessTimes` fails.
     pub fn from_pid(pid: u32) -> Result<Self> {
         let handle = ProcessHandle::open(pid, PROCESS_QUERY_INFORMATION)?;
         let creation_time = handle.creation_time()?;
@@ -75,7 +82,7 @@ impl ProcessId {
 impl ProcessHandle {
     fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         let handle = unsafe { OpenProcess(access, false, pid) }
-            .map_err(|source| Error::OpenProcess { pid, source })?;
+            .map_err(|source| Error::from_open_process(pid, source))?;
         Ok(Self(handle))
     }
 
@@ -104,7 +111,12 @@ impl ProcessHandle {
 
     fn open_verified(target: ProcessId, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         let handle = Self::open(target.pid, access)?;
-        let actual = handle.creation_time()?;
+        let actual = handle.creation_time().map_err(|error| match error {
+            Error::Win32 { operation, source } => {
+                Error::from_verified_operation(target.pid, operation, source)
+            }
+            other => other,
+        })?;
         if actual != target.creation_time {
             return Err(Error::PidReused {
                 pid: target.pid,
@@ -133,14 +145,13 @@ fn page_size() -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
 pub fn empty_working_set(target: ProcessId) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe { EmptyWorkingSet(handle.0) }.map_err(|source| Error::Win32 {
-        operation: "EmptyWorkingSet",
-        source,
-    })?;
+    unsafe { EmptyWorkingSet(handle.0) }
+        .map_err(|source| Error::from_verified_operation(target.pid, "EmptyWorkingSet", source))?;
     Ok(())
 }
 
@@ -150,7 +161,12 @@ pub fn empty_working_set(target: ProcessId) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`Error::InvalidLimit`] if `max_mb == 0`, or [`Error::OpenProcess`],
-/// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
+/// [`Error::ProcessGone`] if the process exited before the call,
+/// [`Error::PidReused`], or [`Error::Win32`] on OS failure. A limit Windows
+/// itself rejects (for example, larger than the machine can grant) is
+/// [`Error::Win32`], never [`Error::ProcessGone`]: the set call reports
+/// both as `ERROR_INVALID_PARAMETER`, so only a process already gone
+/// before the call is named gone.
 pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
     if max_mb == 0 {
         return Err(Error::InvalidLimit(max_mb));
@@ -162,6 +178,7 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
         min_bytes,
         max_bytes,
         QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+        false,
     )
 }
 
@@ -192,7 +209,10 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 ///
 /// Returns [`Error::InvalidLimit`] if `min_mb == 0`, if `max_mb < min_mb`, or if a
 /// value overflows the byte conversion, or [`Error::OpenProcess`],
-/// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
+/// [`Error::ProcessGone`] if the process exited before the call,
+/// [`Error::PidReused`], or [`Error::Win32`] on OS failure. As in [`cap`],
+/// a limit Windows itself rejects is [`Error::Win32`], never
+/// [`Error::ProcessGone`].
 pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Result<()> {
     let (min_bytes, max_bytes) = hard_limit_bytes(min_mb, max_mb)?;
     set_working_set(
@@ -200,6 +220,7 @@ pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Re
         min_bytes,
         max_bytes,
         QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+        false,
     )
 }
 
@@ -262,13 +283,16 @@ pub struct PinOutcome {
 /// when pinning fails with [`Error::Win32`]; an error that would fail the
 /// fallback identically ([`Error::PidReused`], [`Error::InvalidLimit`],
 /// [`Error::OpenProcess`]) surfaces directly instead of being masked by a
-/// second failure. A fallback failure is returned as the error; a trim
-/// failure is not, and is reported in [`PinOutcome::trim`]. Use [`release`]
+/// second failure; [`Error::ProcessGone`] surfaces directly too, since a
+/// process that exited cannot be capped either. A fallback failure is
+/// returned as the error; a trim failure is not, and is reported in
+/// [`PinOutcome::trim`]. Use [`release`]
 /// to return to the Windows default soft limits.
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidLimit`] if `limit_mb == 0`, or [`Error::OpenProcess`],
+/// [`Error::ProcessGone`] if the process exited before pinning,
 /// [`Error::PidReused`], or [`Error::Win32`] when pinning and any fallback fail.
 pub fn pin_working_set(target: ProcessId, limit_mb: u32, trim_first: bool) -> Result<PinOutcome> {
     pin_sequence(
@@ -313,21 +337,34 @@ fn pin_sequence(
     }
 }
 
+/// `map_gone` is only for calls whose limits are fixed and known-valid
+/// ([`release`]): there `ERROR_INVALID_PARAMETER` can only mean the
+/// process exited. With caller-supplied limits the same code also means
+/// Windows rejected the limit itself, so it stays [`Error::Win32`] rather
+/// than claiming a live process is gone.
 fn set_working_set(
     target: ProcessId,
     min_bytes: usize,
     max_bytes: usize,
     flags: SETPROCESSWORKINGSETSIZEEX_FLAGS,
+    map_gone: bool,
 ) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }.map_err(
-        |source| Error::Win32 {
+    unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }
+        .map_err(|source| set_working_set_error(target.pid, source, map_gone))?;
+    Ok(())
+}
+
+fn set_working_set_error(pid: u32, source: windows::core::Error, map_gone: bool) -> Error {
+    if map_gone {
+        Error::from_verified_operation(pid, "SetProcessWorkingSetSizeEx", source)
+    } else {
+        Error::Win32 {
             operation: "SetProcessWorkingSetSizeEx",
             source,
-        },
-    )?;
-    Ok(())
+        }
+    }
 }
 
 /// Restores `target` to Windows default soft working-set limits (50 / 345 pages, hard max disabled)
@@ -335,7 +372,8 @@ fn set_working_set(
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
 pub fn release(target: ProcessId) -> Result<()> {
     let page = page_size();
     set_working_set(
@@ -343,6 +381,7 @@ pub fn release(target: ProcessId) -> Result<()> {
         DEFAULT_MIN_PAGES * page,
         DEFAULT_MAX_PAGES * page,
         QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        true,
     )
 }
 
@@ -359,8 +398,9 @@ pub fn release(target: ProcessId) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`]
-/// if the base memory counters cannot be read.
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`] if the base memory counters
+/// cannot be read.
 pub fn inspect(target: ProcessId) -> Result<ProcessMetrics> {
     let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION)?;
     let (_, cpu_time_ms) = handle.times()?;
@@ -434,12 +474,101 @@ fn read_remote_struct<T: Default>(handle: HANDLE, address: *const c_void) -> Res
     Ok(value)
 }
 
+/// Returns the full image path of the verified process `target` via
+/// [`QueryFullProcessImageNameW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew).
+///
+/// Identity is revalidated on the same handle the path is read from, so a
+/// recycled PID yields [`Error::PidReused`] instead of another process's
+/// path. Opens with `PROCESS_QUERY_LIMITED_INFORMATION` only.
+///
+/// # Errors
+///
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
+pub fn image_path(target: ProcessId) -> Result<PathBuf> {
+    let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // Long paths can reach 32k UTF-16 code units.
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .map_err(|source| Error::Win32 {
+        operation: "QueryFullProcessImageNameW",
+        source,
+    })?;
+    Ok(PathBuf::from(String::from_utf16_lossy(
+        &buffer[..length as usize],
+    )))
+}
+
+/// Terminates the verified process `target` with `exit_code` via
+/// [`TerminateProcess`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess),
+/// then waits up to `wait` for it to exit on the same handle.
+///
+/// Identity is revalidated on the handle that is terminated, so a recycled
+/// PID yields [`Error::PidReused`] and the new process is never touched.
+/// Returns `true` when the process exited within `wait`, `false` when it
+/// was still running after it.
+///
+/// # Errors
+///
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
+pub fn terminate(target: ProcessId, exit_code: u32, wait: Duration) -> Result<bool> {
+    // `SYNCHRONIZE` (0x0010_0000) is what lets the wait below observe
+    // the exit; without it `WaitForSingleObject` fails outright.
+    let access = PROCESS_ACCESS_RIGHTS(
+        PROCESS_TERMINATE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0 | 0x0010_0000,
+    );
+    let handle = ProcessHandle::open_verified(target, access)?;
+    unsafe { TerminateProcess(handle.0, exit_code) }
+        .map_err(|source| Error::from_verified_operation(target.pid, "TerminateProcess", source))?;
+    let outcome = unsafe { WaitForSingleObject(handle.0, wait_ms(wait)) };
+    match classify_wait(outcome) {
+        Some(exited) => Ok(exited),
+        // `WAIT_FAILED`: report the system error, not the outcome value.
+        None => Err(Error::Win32 {
+            operation: "WaitForSingleObject",
+            source: windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                unsafe { GetLastError() }.0,
+            )),
+        }),
+    }
+}
+
+/// `u32::MAX` is `INFINITE` to `WaitForSingleObject`; cap below it so a
+/// huge `wait` — including exactly `u32::MAX` milliseconds — still times
+/// out instead of blocking forever.
+fn wait_ms(wait: Duration) -> u32 {
+    u32::try_from(wait.as_millis())
+        .unwrap_or(u32::MAX)
+        .min(u32::MAX - 1)
+}
+
+/// `Some(true)` when the process exited, `Some(false)` on timeout, `None`
+/// when the wait itself failed.
+fn classify_wait(outcome: windows::Win32::Foundation::WAIT_EVENT) -> Option<bool> {
+    if outcome == WAIT_OBJECT_0 {
+        Some(true)
+    } else if outcome == WAIT_TIMEOUT {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Reads `target`'s command line from its remote PEB via `NtQueryInformationProcess` and `ReadProcessMemory`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::OpenProcess`] (requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`),
-/// [`Error::PidReused`], or [`Error::Win32`].
+/// [`Error::ProcessGone`], [`Error::PidReused`], or [`Error::Win32`].
 pub fn command_line(target: ProcessId) -> Result<String> {
     let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
 
@@ -499,8 +628,20 @@ pub fn command_line(target: ProcessId) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Tests that mutate this process's own working set must not run
+    /// concurrently: an accepted huge cap would replace the cycle test's
+    /// 16 MB cap mid-touch.
+    static OWN_WORKING_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn own_working_set() -> std::sync::MutexGuard<'static, ()> {
+        OWN_WORKING_SET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn rejects_zero_limit_and_reused_pid() {
+        let _guard = own_working_set();
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         assert!(matches!(cap(me, 0), Err(Error::InvalidLimit(0))));
         assert!(matches!(
@@ -528,6 +669,33 @@ mod tests {
             Err(Error::InvalidLimit(0))
         ));
 
+        // A huge caller limit never reports the live process gone. The
+        // hard-minimum set is rejected by Windows and stays Win32; a huge
+        // ceiling-only cap may simply be accepted, and pin then reports
+        // the rejected pin in its outcome instead of skipping fallback.
+        assert!(
+            matches!(
+                set_working_set_limits(me, u32::MAX, u32::MAX),
+                Err(Error::Win32 { .. })
+            ),
+            "huge hard limits must stay Win32"
+        );
+        assert!(
+            matches!(cap(me, u32::MAX), Ok(()) | Err(Error::Win32 { .. })),
+            "huge cap must be accepted or Win32, never ProcessGone"
+        );
+        match pin_working_set(me, u32::MAX, false) {
+            Ok(outcome) => assert!(
+                matches!(outcome.pin_error, Some(Error::Win32 { .. })),
+                "rejected pin must report Win32: {outcome:?}"
+            ),
+            Err(error) => assert!(
+                matches!(error, Error::Win32 { .. }),
+                "huge pin must fail as Win32, never ProcessGone: {error:?}"
+            ),
+        }
+        let _ = release(me);
+
         let stale = ProcessId {
             pid: me.pid,
             creation_time: 0,
@@ -537,6 +705,23 @@ mod tests {
             pin_working_set(stale, 24, false),
             Err(Error::PidReused { .. })
         ));
+    }
+
+    #[test]
+    fn set_working_set_error_maps_gone_only_for_fixed_limits() {
+        let invalid = || windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(87));
+        // Caller-supplied limits: 87 may be the limit itself, stays Win32.
+        assert!(matches!(
+            set_working_set_error(7, invalid(), false),
+            Error::Win32 { .. }
+        ));
+        // Fixed limits (release): 87 can only mean the process exited.
+        assert!(matches!(
+            set_working_set_error(7, invalid(), true),
+            Error::ProcessGone { pid: 7 }
+        ));
+        let denied = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(5));
+        assert!(set_working_set_error(7, denied, true).is_access_denied());
     }
 
     fn win32_error() -> Error {
@@ -682,6 +867,8 @@ mod tests {
                     0x8007_0005_u32 as i32,
                 )),
             },
+            // A process that exited cannot be capped either: no fallback.
+            Error::ProcessGone { pid: 1 },
         ] {
             let calls = std::cell::RefCell::new(Vec::new());
             let error = pin_sequence(
@@ -697,7 +884,10 @@ mod tests {
             .expect_err("pin error surfaces directly");
             assert!(matches!(
                 error,
-                Error::PidReused { .. } | Error::InvalidLimit(0) | Error::OpenProcess { .. }
+                Error::PidReused { .. }
+                    | Error::InvalidLimit(0)
+                    | Error::OpenProcess { .. }
+                    | Error::ProcessGone { .. }
             ));
             assert!(calls.borrow().is_empty());
         }
@@ -719,6 +909,70 @@ mod tests {
         )
         .expect_err("fallback failure surfaces");
         assert!(matches!(error, Error::InvalidLimit(0)));
+    }
+
+    #[test]
+    fn image_path_reads_verified_process() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let path = image_path(me).expect("image path of current process");
+        let exe = std::env::current_exe().expect("current exe");
+        assert_eq!(
+            path.to_string_lossy().to_lowercase(),
+            exe.to_string_lossy().to_lowercase()
+        );
+
+        let stale = ProcessId {
+            pid: me.pid,
+            creation_time: me.creation_time.wrapping_add(1),
+        };
+        assert!(matches!(image_path(stale), Err(Error::PidReused { .. })));
+    }
+
+    #[test]
+    fn terminate_only_touches_verified_identity() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let target = ProcessId::from_pid(child.id()).expect("child ProcessId");
+
+        // A stale identity must not terminate the process now at that PID.
+        let stale = ProcessId {
+            pid: target.pid,
+            creation_time: target.creation_time.wrapping_add(1),
+        };
+        assert!(matches!(
+            terminate(stale, 1, Duration::from_secs(3)),
+            Err(Error::PidReused { .. })
+        ));
+        assert!(
+            child.try_wait().expect("child status").is_none(),
+            "stale terminate must leave the process running"
+        );
+
+        let exited = terminate(target, 1, Duration::from_secs(3)).expect("terminate child");
+        assert!(exited, "child should exit within the wait");
+        let status = child.wait().expect("reap child");
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
+    fn terminate_wait_conversion_and_outcome() {
+        assert_eq!(wait_ms(Duration::ZERO), 0);
+        assert_eq!(wait_ms(Duration::from_micros(500)), 0);
+        assert_eq!(wait_ms(Duration::from_millis(1_500)), 1_500);
+        // Exactly u32::MAX ms must not become INFINITE, and neither must
+        // anything larger.
+        assert_eq!(
+            wait_ms(Duration::from_millis(u64::from(u32::MAX))),
+            u32::MAX - 1
+        );
+        assert_eq!(wait_ms(Duration::MAX), u32::MAX - 1);
+
+        assert_eq!(classify_wait(WAIT_OBJECT_0), Some(true));
+        assert_eq!(classify_wait(WAIT_TIMEOUT), Some(false));
+        assert_eq!(classify_wait(windows::Win32::Foundation::WAIT_FAILED), None);
     }
 
     #[test]
@@ -782,6 +1036,7 @@ mod tests {
 
     #[test]
     fn cap_trim_limits_and_release_cycle() {
+        let _guard = own_working_set();
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
         let mut buf = vec![1u8; crate::utils::mb_to_bytes(48)];

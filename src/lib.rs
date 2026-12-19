@@ -19,8 +19,8 @@ pub use memleash_win32::{
     Error, MemoryAvailability, MemoryWatcher, PinOutcome, PinTrim, ProcessDiscovery, ProcessId,
     ProcessInfo, ProcessMetrics, Result, SystemMemory, WindowCandidate, WindowState,
     active_audio_pids, cap, command_line, empty_working_set, find_by_name, find_windows,
-    foreground_pid, inspect, pin_working_set, release, set_working_set_limits, system_memory,
-    window_state, working_set_mb,
+    foreground_pid, image_path, inspect, pin_working_set, release, set_working_set_limits,
+    system_memory, terminate, window_state, working_set_mb,
 };
 
 /// A single running process classified against an [`AppProfile`] during [`scan`].
@@ -36,14 +36,24 @@ pub struct ScannedProcess {
     pub sub_label: Option<String>,
     /// Stable PID-free identity (`"{role}:{sub_label}"` or `role`).
     pub identity: String,
-    /// Limits and management policy for the matched role.
-    pub config: RoleConfig,
+    /// Limits and management policy for the matched role, or `None` for a
+    /// classification-only profile. Batch actions skip `None`.
+    pub config: Option<RoleConfig>,
     /// Point-in-time working-set, page-fault, and CPU counters, or `None` if inspection failed.
     pub metrics: Option<ProcessMetrics>,
     /// `true` if this PID currently owns the foreground window.
     pub is_foreground: bool,
     /// `true` if this PID currently owns an active WASAPI audio session.
     pub is_audio: bool,
+    /// `true` if this process's parent is not among the discovered
+    /// processes: a root of the application's process tree. Not the same
+    /// as [`ScannedProcess::is_main`]: an orphan helper whose parent is
+    /// gone is a tree root without being the principal.
+    pub is_root: bool,
+    /// `true` if this is the principal process: its command line carries
+    /// no `--type` switch (see `Classification::is_main`). This is the
+    /// set to pass as `main_pids` to [`window_state`].
+    pub is_main: bool,
 }
 
 /// Summary returned by [`AppSnapshot`] batch actions (`cap_all`, `empty_all`, `release_all`).
@@ -95,7 +105,7 @@ impl AppSnapshot {
     {
         let mut report = ActionReport::default();
         for proc in &self.processes {
-            if !proc.config.managed {
+            if !proc.config.is_some_and(|config| config.managed) {
                 report.skipped += 1;
                 continue;
             }
@@ -107,12 +117,14 @@ impl AppSnapshot {
         report
     }
 
-    /// Applies [`cap`] with `proc.config.initial_mb` to every managed process in the snapshot.
+    /// Applies [`cap`] with the role config's `initial_mb` to every managed process in the snapshot.
+    /// Processes without a config (classification-only profile) are skipped.
     ///
     /// When `trim` is `true`, calls [`empty_working_set`] right after capping each process.
     pub fn cap_all(&self, trim: bool) -> ActionReport {
         self.run_for_managed(|proc| {
-            cap(proc.info.id, proc.config.initial_mb)?;
+            let config = proc.config.expect("managed processes carry a config");
+            cap(proc.info.id, config.initial_mb)?;
             if trim {
                 empty_working_set(proc.info.id)?;
             }
@@ -129,6 +141,28 @@ impl AppSnapshot {
     /// (50 / 345 pages per [`SetProcessWorkingSetSizeEx`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)).
     pub fn release_all(&self) -> ActionReport {
         self.run_for_managed(|proc| release(proc.info.id))
+    }
+}
+
+/// PIDs in the tree rooted at `root_pid` (the root itself included), given
+/// `(pid, parent_pid)` pairs for the discovered processes. Processes from
+/// other trees — orphan helpers whose root is gone — are excluded.
+pub fn descendant_pids(
+    processes: impl IntoIterator<Item = (u32, u32)>,
+    root_pid: u32,
+) -> HashSet<u32> {
+    let processes: Vec<(u32, u32)> = processes.into_iter().collect();
+    let mut ids = HashSet::from([root_pid]);
+    loop {
+        let before = ids.len();
+        for &(pid, parent_pid) in &processes {
+            if ids.contains(&parent_pid) {
+                ids.insert(pid);
+            }
+        }
+        if ids.len() == before {
+            return ids;
+        }
     }
 }
 
@@ -157,9 +191,7 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
     };
     let fg = foreground_pid();
 
-    let pid_list: Vec<u32> = raw_processes.iter().map(|p| p.id.pid).collect();
-    let pid_set: HashSet<u32> = pid_list.iter().copied().collect();
-    let (win_state, main_window) = window_state(&pid_list);
+    let pid_set: HashSet<u32> = raw_processes.iter().map(|p| p.id.pid).collect();
 
     let mut processes = Vec::with_capacity(raw_processes.len());
     for info in raw_processes {
@@ -176,12 +208,24 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
             role: class.role.to_string(),
             sub_label: class.sub_label,
             identity: class.identity,
-            config: *class.config,
+            config: class.config.copied(),
             metrics,
             is_foreground,
             is_audio,
+            is_root,
+            is_main: class.is_main,
         });
     }
+
+    // The principal's window decides the state, not a tree root's: an
+    // orphan helper left visible must not mask a main hidden to the tray.
+    let pid_list: Vec<u32> = processes.iter().map(|p| p.info.id.pid).collect();
+    let main_pids: Vec<u32> = processes
+        .iter()
+        .filter(|p| p.is_main)
+        .map(|p| p.info.id.pid)
+        .collect();
+    let (win_state, main_window) = window_state(&pid_list, &main_pids, |_| true);
 
     AppSnapshot {
         exe_name: profile.exe_name().to_string(),
@@ -209,10 +253,12 @@ mod tests {
             role: "Main".to_string(),
             sub_label: None,
             identity: "Main".to_string(),
-            config,
+            config: Some(config),
             metrics: None,
             is_foreground: false,
             is_audio: false,
+            is_root: false,
+            is_main: false,
         }
     }
 
@@ -256,6 +302,28 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_actions_skip_processes_without_config() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let mut classified = fake_scanned(me, RoleConfig::new(4, 32));
+        classified.config = None;
+        let snap = AppSnapshot {
+            exe_name: "test.exe".to_string(),
+            window_state: WindowState::NotFound,
+            window: None,
+            active_audio_pids: HashSet::new(),
+            audio_available: true,
+            processes: vec![classified],
+            skipped_processes: 0,
+        };
+
+        for report in [snap.cap_all(true), snap.empty_all(), snap.release_all()] {
+            assert_eq!(report.skipped, 1);
+            assert_eq!(report.succeeded, 0);
+            assert!(report.is_ok());
+        }
+    }
+
+    #[test]
     fn scan_finds_current_process_and_handles_missing_exe() {
         let exe = std::env::current_exe().expect("current_exe");
         let name = exe
@@ -273,6 +341,7 @@ mod tests {
             .find(|p| p.info.id.pid == current_pid)
             .expect("current PID in snapshot");
         assert_eq!(current.identity, "Main");
+        assert!(current.is_root, "test process parent is outside the scan");
         assert!(current.command_line.is_some());
         assert!(current.metrics.is_some());
         assert_eq!(snap.skipped_processes, 0);
@@ -297,6 +366,63 @@ mod tests {
 
         assert!(snap.processes.is_empty());
         assert_eq!(snap.skipped_processes, 2);
+    }
+
+    #[test]
+    fn scan_discovery_marks_tree_root_and_main() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let exe_name = std::env::current_exe()
+            .expect("current_exe")
+            .file_name()
+            .expect("exe file name")
+            .to_string_lossy()
+            .into_owned();
+        let profile = AppProfile::single(exe_name.clone(), RoleConfig::new(4, 32));
+        // Same live process twice: once with its parent inside the
+        // discovery, once with the parent outside it.
+        let discovery = ProcessDiscovery {
+            processes: vec![
+                ProcessInfo {
+                    id: me,
+                    parent_pid: me.pid,
+                    exe_name: exe_name.clone(),
+                },
+                ProcessInfo {
+                    id: me,
+                    parent_pid: u32::MAX,
+                    exe_name,
+                },
+            ],
+            skipped: 0,
+        };
+
+        let snap = scan_discovery(&profile, discovery);
+
+        let child = snap
+            .processes
+            .iter()
+            .find(|p| p.info.parent_pid == me.pid)
+            .expect("entry with parent inside");
+        assert!(!child.is_root, "parent inside the discovery is not a root");
+        let root = snap
+            .processes
+            .iter()
+            .find(|p| p.info.parent_pid == u32::MAX)
+            .expect("entry with parent outside");
+        assert!(root.is_root);
+        // The test binary's command line carries no `--type` switch.
+        assert!(child.is_main && root.is_main);
+    }
+
+    #[test]
+    fn descendant_pids_walks_only_the_root_tree() {
+        // 1 -> 2 -> 4, 1 -> 3; 9 -> 10 is an orphan tree.
+        let processes = [(1, 0), (2, 1), (3, 1), (4, 2), (9, 0), (10, 9)];
+        assert_eq!(descendant_pids(processes, 1), HashSet::from([1, 2, 3, 4]));
+        assert_eq!(descendant_pids(processes, 9), HashSet::from([9, 10]));
+        assert_eq!(descendant_pids(processes, 4), HashSet::from([4]));
+        // Unknown root still yields just itself, like the manual walk did.
+        assert_eq!(descendant_pids(processes, 77), HashSet::from([77]));
     }
 
     #[test]

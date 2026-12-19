@@ -157,18 +157,20 @@ pub fn find_windows(pids: &[u32]) -> Vec<WindowCandidate> {
 
 /// The window that best represents the application: the largest one on
 /// screen, then the largest minimized one, then the largest remaining one.
-fn largest_window(candidates: &[WindowCandidate]) -> Option<&WindowCandidate> {
+fn largest_window<'a>(candidates: &[&'a WindowCandidate]) -> Option<&'a WindowCandidate> {
     candidates
         .iter()
+        .copied()
         .filter(|w| w.on_screen && !w.iconic)
         .max_by_key(|w| w.area)
         .or_else(|| {
             candidates
                 .iter()
+                .copied()
                 .filter(|w| w.iconic)
                 .max_by_key(|w| w.area)
         })
-        .or_else(|| candidates.iter().max_by_key(|w| w.area))
+        .or_else(|| candidates.iter().copied().max_by_key(|w| w.area))
 }
 
 /// Derives a [`WindowState`] and representative window from `candidates` and `is_foreground`.
@@ -183,6 +185,14 @@ pub fn classify_windows(
     candidates: &[WindowCandidate],
     is_foreground: bool,
 ) -> (WindowState, Option<&WindowCandidate>) {
+    let refs: Vec<&WindowCandidate> = candidates.iter().collect();
+    classify_refs(&refs, is_foreground)
+}
+
+fn classify_refs<'a>(
+    candidates: &[&'a WindowCandidate],
+    is_foreground: bool,
+) -> (WindowState, Option<&'a WindowCandidate>) {
     if candidates.is_empty() {
         return (WindowState::NotFound, None);
     }
@@ -201,11 +211,59 @@ pub fn classify_windows(
 
 /// Checks foreground ownership and enumerates `pids` to return the live [`WindowState`]
 /// and its representative [`WindowCandidate`].
-pub fn window_state(pids: &[u32]) -> (WindowState, Option<WindowCandidate>) {
+///
+/// `filter` drops candidates the caller does not count as real windows
+/// (for example, support surfaces with a tiny area). When any surviving
+/// candidate belongs to a PID in `main_pids`, only those candidates decide
+/// the state: helper processes can own titled windows too, but the main
+/// process's window is the one that represents the app — an orphan helper
+/// left visible must not mask a main window hidden to the tray. Pass the
+/// principal PIDs (see `ScannedProcess::is_main` in the root crate), not
+/// tree roots. Candidates are sorted by `(pid, hwnd)` first, so the
+/// representative pick is deterministic between calls. Only the state and
+/// representative come back; the candidate pool behind them is not
+/// returned, so callers logging pool evidence re-enumerate with
+/// [`find_windows`].
+pub fn window_state(
+    pids: &[u32],
+    main_pids: &[u32],
+    filter: impl Fn(&WindowCandidate) -> bool,
+) -> (WindowState, Option<WindowCandidate>) {
     let is_foreground = foreground_pid().is_some_and(|fg| pids.contains(&fg));
-    let candidates = find_windows(pids);
-    let (state, rep) = classify_windows(&candidates, is_foreground);
+    let candidates = prepare_candidates(find_windows(pids), filter);
+    let (state, rep) = classify_candidates(&candidates, main_pids, is_foreground);
     (state, rep.cloned())
+}
+
+/// Applies the caller's `filter` and sorts by `(pid, hwnd)`, so the
+/// representative pick does not depend on enumeration order.
+fn prepare_candidates(
+    candidates: Vec<WindowCandidate>,
+    filter: impl Fn(&WindowCandidate) -> bool,
+) -> Vec<WindowCandidate> {
+    let mut candidates: Vec<WindowCandidate> =
+        candidates.into_iter().filter(|w| filter(w)).collect();
+    candidates.sort_by_key(|w| (w.pid, w.hwnd));
+    candidates
+}
+
+/// [`classify_windows`] over the main-owned candidates when there are any,
+/// otherwise over all of them.
+fn classify_candidates<'a>(
+    candidates: &'a [WindowCandidate],
+    main_pids: &[u32],
+    is_foreground: bool,
+) -> (WindowState, Option<&'a WindowCandidate>) {
+    let preferred: Vec<&WindowCandidate> = candidates
+        .iter()
+        .filter(|w| main_pids.contains(&w.pid))
+        .collect();
+    if preferred.is_empty() {
+        let refs: Vec<&WindowCandidate> = candidates.iter().collect();
+        classify_refs(&refs, is_foreground)
+    } else {
+        classify_refs(&preferred, is_foreground)
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +377,66 @@ mod tests {
         assert_eq!(rep.map(|w| w.hwnd), Some(21));
     }
 
+    #[test]
+    fn main_candidates_decide_window_state_over_helpers() {
+        let mut helper_visible = win(30, true, false, 9_000);
+        helper_visible.pid = 2;
+        let mut main_hidden = win(31, false, false, 100);
+        main_hidden.pid = 1;
+        let candidates = [helper_visible, main_hidden];
+
+        // The main window hidden to the tray decides: an orphan helper
+        // left visible does not mask it.
+        let (state, rep) = classify_candidates(&candidates, &[1], false);
+        assert_eq!(state, WindowState::Hidden);
+        assert_eq!(rep.map(|w| w.hwnd), Some(31));
+
+        // No main candidate: every candidate counts again.
+        let (state, rep) = classify_candidates(&candidates, &[99], false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(30));
+
+        // Main visible over helper minimized: main still represents.
+        let mut main_visible = win(32, true, false, 100);
+        main_visible.pid = 1;
+        let mut helper_minimized = win(33, false, true, 9_000);
+        helper_minimized.pid = 2;
+        let candidates = [helper_minimized, main_visible];
+        let (state, rep) = classify_candidates(&candidates, &[1], false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(32));
+    }
+
+    #[test]
+    fn prepare_candidates_filters_and_orders_deterministically() {
+        // Equal areas: the representative is decided by the (pid, hwnd)
+        // order alone, so both enumeration orders must pick the same one.
+        let mut a = win(42, true, false, 1_000);
+        a.pid = 2;
+        let mut b = win(7, true, false, 1_000);
+        b.pid = 1;
+        let mut tiny = win(9, true, false, 100);
+        tiny.pid = 1;
+
+        for input in [
+            vec![a.clone(), tiny.clone(), b.clone()],
+            vec![b.clone(), tiny.clone(), a.clone()],
+        ] {
+            let prepared = prepare_candidates(input, |w| w.area >= 256);
+            assert_eq!(
+                prepared.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+                [7, 42],
+                "filter drops the tiny window, order is (pid, hwnd)"
+            );
+            let (state, rep) = classify_candidates(&prepared, &[], false);
+            assert_eq!(state, WindowState::BackgroundVisible);
+            assert_eq!(rep.map(|w| w.hwnd), Some(42));
+        }
+
+        // A filter rejecting everything leaves no candidates at all.
+        assert!(prepare_candidates(vec![a, b], |_| false).is_empty());
+    }
+
     struct TestWindow(HWND);
 
     impl TestWindow {
@@ -371,7 +489,10 @@ mod tests {
         use windows::core::w;
 
         let pid = std::process::id();
-        assert_eq!(window_state(&[pid]).0, WindowState::NotFound);
+        assert_eq!(
+            window_state(&[pid], &[pid], |_| true).0,
+            WindowState::NotFound
+        );
 
         let window = TestWindow::new(w!("memleash-test-window"));
         let hwnd = window.hwnd_usize();
@@ -387,7 +508,17 @@ mod tests {
         assert!(!cand.iconic);
         assert!(cand.area > 0);
         assert!(matches!(
-            window_state(&[pid]).0,
+            window_state(&[pid], &[pid], |_| true).0,
+            WindowState::BackgroundVisible | WindowState::Foreground
+        ));
+        // The caller's filter is honored live: rejecting every candidate
+        // reads as not found, an area floor keeps the real window.
+        assert_eq!(
+            window_state(&[pid], &[pid], |_| false).0,
+            WindowState::NotFound
+        );
+        assert!(matches!(
+            window_state(&[pid], &[pid], |w| w.area >= 256).0,
             WindowState::BackgroundVisible | WindowState::Foreground
         ));
 
@@ -411,11 +542,17 @@ mod tests {
             .expect("hidden window should still be enumerated");
         assert!(!cand.on_screen);
         assert!(!cand.iconic);
-        assert_eq!(window_state(&[pid]).0, WindowState::Hidden);
+        assert_eq!(
+            window_state(&[pid], &[pid], |_| true).0,
+            WindowState::Hidden
+        );
 
         drop(window);
         let after_drop = find_windows(&[pid]);
         assert!(!after_drop.iter().any(|c| c.hwnd == hwnd));
-        assert_eq!(window_state(&[pid]).0, WindowState::NotFound);
+        assert_eq!(
+            window_state(&[pid], &[pid], |_| true).0,
+            WindowState::NotFound
+        );
     }
 }
