@@ -190,10 +190,7 @@ pub fn classify_windows(
     if is_foreground && candidates.iter().any(|w| w.on_screen) {
         return (WindowState::Foreground, rep);
     }
-    if candidates
-        .iter()
-        .any(|w| w.on_screen && !w.iconic && w.area > 0)
-    {
+    if candidates.iter().any(|w| w.on_screen && !w.iconic) {
         return (WindowState::BackgroundVisible, rep);
     }
     if candidates.iter().any(|w| w.iconic) {
