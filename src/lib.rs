@@ -45,6 +45,9 @@ pub struct ScannedProcess {
     pub is_foreground: bool,
     /// `true` if this PID currently owns an active WASAPI audio session.
     pub is_audio: bool,
+    /// `true` if this process's parent is not among the discovered
+    /// processes: a root of the application's process tree.
+    pub is_root: bool,
 }
 
 /// Summary returned by [`AppSnapshot`] batch actions (`cap_all`, `empty_all`, `release_all`).
@@ -135,6 +138,28 @@ impl AppSnapshot {
     }
 }
 
+/// PIDs in the tree rooted at `root_pid` (the root itself included), given
+/// `(pid, parent_pid)` pairs for the discovered processes. Processes from
+/// other trees — orphan helpers whose root is gone — are excluded.
+pub fn descendant_pids(
+    processes: impl IntoIterator<Item = (u32, u32)>,
+    root_pid: u32,
+) -> HashSet<u32> {
+    let processes: Vec<(u32, u32)> = processes.into_iter().collect();
+    let mut ids = HashSet::from([root_pid]);
+    loop {
+        let before = ids.len();
+        for &(pid, parent_pid) in &processes {
+            if ids.contains(&parent_pid) {
+                ids.insert(pid);
+            }
+        }
+        if ids.len() == before {
+            return ids;
+        }
+    }
+}
+
 /// Discovers running processes matching `profile.exe_name()`, classifies each one, and captures
 /// window state, active audio sessions, and per-process metrics.
 ///
@@ -162,7 +187,12 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
 
     let pid_list: Vec<u32> = raw_processes.iter().map(|p| p.id.pid).collect();
     let pid_set: HashSet<u32> = pid_list.iter().copied().collect();
-    let (win_state, main_window) = window_state(&pid_list);
+    let root_pids: Vec<u32> = raw_processes
+        .iter()
+        .filter(|p| !pid_set.contains(&p.parent_pid))
+        .map(|p| p.id.pid)
+        .collect();
+    let (win_state, main_window) = window_state(&pid_list, &root_pids, |_| true);
 
     let mut processes = Vec::with_capacity(raw_processes.len());
     for info in raw_processes {
@@ -183,6 +213,7 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
             metrics,
             is_foreground,
             is_audio,
+            is_root,
         });
     }
 
@@ -216,6 +247,7 @@ mod tests {
             metrics: None,
             is_foreground: false,
             is_audio: false,
+            is_root: false,
         }
     }
 
