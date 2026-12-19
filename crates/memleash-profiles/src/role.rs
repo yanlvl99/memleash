@@ -210,6 +210,13 @@ fn extract_flag_value(cmd: &str, flag: &str) -> Option<String> {
     flag_occurrences(cmd, flag).into_iter().next().flatten()
 }
 
+/// `true` when `cmd` carries no `--type` switch: the Chromium principal
+/// process, as opposed to a spawned child type (renderer, GPU, utility),
+/// which always carries one.
+pub(crate) fn is_principal(cmd: &str) -> bool {
+    flag_occurrences(cmd, "--type").is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

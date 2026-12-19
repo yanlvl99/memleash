@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 yanlvl99
 
-use crate::role::{MatchRule, RoleConfig, SubLabelRule};
+use crate::role::{MatchRule, RoleConfig, SubLabelRule, is_principal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RoleDefinition {
@@ -23,6 +23,14 @@ pub struct Classification<'a> {
     /// Limits and management policy for the matched role, or `None` for a
     /// classification-only profile that carries no limits.
     pub config: Option<&'a RoleConfig>,
+    /// `true` when the command line carries no `--type` switch: the
+    /// Chromium principal process, as opposed to a spawned child type.
+    /// This is not tree-rootness — an orphan helper whose parent is gone
+    /// is a tree root but still carries `--type`, and the principal
+    /// holding an audio session classifies as `Audio`, not `Main`, while
+    /// staying principal. An empty or unreadable command line counts as
+    /// principal.
+    pub is_main: bool,
 }
 
 /// Ordered set of rules describing how to classify a target executable's processes.
@@ -129,6 +137,7 @@ impl AppProfile {
     ///
     /// Returns the first matching rule, or the fallback role if none match.
     pub fn classify(&self, cmd: &str, is_root: bool, is_audio: bool) -> Classification<'_> {
+        let is_main = is_principal(cmd);
         for def in &self.roles {
             if def.rule.matches(cmd, is_root, is_audio) {
                 let sub_label = def.sub_labels.iter().find_map(|rule| rule.extract(cmd));
@@ -141,6 +150,7 @@ impl AppProfile {
                     sub_label,
                     identity,
                     config: def.config.as_ref(),
+                    is_main,
                 };
             }
         }
@@ -150,6 +160,7 @@ impl AppProfile {
             sub_label: None,
             identity: self.fallback_name.clone(),
             config: self.fallback_config.as_ref(),
+            is_main,
         }
     }
 }
