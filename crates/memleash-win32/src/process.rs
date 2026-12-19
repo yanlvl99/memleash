@@ -871,6 +871,24 @@ mod tests {
     }
 
     #[test]
+    fn terminate_wait_conversion_and_outcome() {
+        assert_eq!(wait_ms(Duration::ZERO), 0);
+        assert_eq!(wait_ms(Duration::from_micros(500)), 0);
+        assert_eq!(wait_ms(Duration::from_millis(1_500)), 1_500);
+        // Exactly u32::MAX ms must not become INFINITE, and neither must
+        // anything larger.
+        assert_eq!(
+            wait_ms(Duration::from_millis(u64::from(u32::MAX))),
+            u32::MAX - 1
+        );
+        assert_eq!(wait_ms(Duration::MAX), u32::MAX - 1);
+
+        assert_eq!(classify_wait(WAIT_OBJECT_0), Some(true));
+        assert_eq!(classify_wait(WAIT_TIMEOUT), Some(false));
+        assert_eq!(classify_wait(windows::Win32::Foundation::WAIT_FAILED), None);
+    }
+
+    #[test]
     fn inspect_and_command_line_read_current_process() {
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
