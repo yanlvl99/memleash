@@ -682,7 +682,6 @@ mod tests {
                 "huge pin must fail as Win32, never ProcessGone: {error:?}"
             ),
         }
-        let _ = release(me);
 
         let stale = ProcessId {
             pid: me.pid,
