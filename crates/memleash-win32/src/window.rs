@@ -364,6 +364,36 @@ mod tests {
         assert_eq!(rep.map(|w| w.hwnd), Some(21));
     }
 
+    #[test]
+    fn root_candidates_decide_window_state_over_helpers() {
+        let mut helper_visible = win(30, true, false, 9_000);
+        helper_visible.pid = 2;
+        let mut root_hidden = win(31, false, false, 100);
+        root_hidden.pid = 1;
+        let candidates = [helper_visible, root_hidden];
+
+        // The root's hidden window decides: helper visibility does not
+        // mask a tray-hidden root.
+        let (state, rep) = classify_candidates(&candidates, &[1], false);
+        assert_eq!(state, WindowState::Hidden);
+        assert_eq!(rep.map(|w| w.hwnd), Some(31));
+
+        // No root candidate: every candidate counts again.
+        let (state, rep) = classify_candidates(&candidates, &[99], false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(30));
+
+        // Root visible over helper minimized: root still represents.
+        let mut root_visible = win(32, true, false, 100);
+        root_visible.pid = 1;
+        let mut helper_minimized = win(33, false, true, 9_000);
+        helper_minimized.pid = 2;
+        let candidates = [helper_minimized, root_visible];
+        let (state, rep) = classify_candidates(&candidates, &[1], false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(32));
+    }
+
     struct TestWindow(HWND);
 
     impl TestWindow {

@@ -330,6 +330,7 @@ mod tests {
             .find(|p| p.info.id.pid == current_pid)
             .expect("current PID in snapshot");
         assert_eq!(current.identity, "Main");
+        assert!(current.is_root, "test process parent is outside the scan");
         assert!(current.command_line.is_some());
         assert!(current.metrics.is_some());
         assert_eq!(snap.skipped_processes, 0);
@@ -354,6 +355,17 @@ mod tests {
 
         assert!(snap.processes.is_empty());
         assert_eq!(snap.skipped_processes, 2);
+    }
+
+    #[test]
+    fn descendant_pids_walks_only_the_root_tree() {
+        // 1 -> 2 -> 4, 1 -> 3; 9 -> 10 is an orphan tree.
+        let processes = [(1, 0), (2, 1), (3, 1), (4, 2), (9, 0), (10, 9)];
+        assert_eq!(descendant_pids(processes, 1), HashSet::from([1, 2, 3, 4]));
+        assert_eq!(descendant_pids(processes, 9), HashSet::from([9, 10]));
+        assert_eq!(descendant_pids(processes, 4), HashSet::from([4]));
+        // Unknown root still yields just itself, like the manual walk did.
+        assert_eq!(descendant_pids(processes, 77), HashSet::from([77]));
     }
 
     #[test]
