@@ -510,11 +510,147 @@ mod tests {
             Err(Error::InvalidLimit(u32::MAX))
         ));
 
+        assert!(matches!(
+            pin_working_set(me, 0, false),
+            Err(Error::InvalidLimit(0))
+        ));
+
         let stale = ProcessId {
             pid: me.pid,
             creation_time: 0,
         };
         assert!(matches!(release(stale), Err(Error::PidReused { .. })));
+        assert!(matches!(
+            pin_working_set(stale, 24, false),
+            Err(Error::PidReused { .. })
+        ));
+    }
+
+    fn win32_error() -> Error {
+        Error::Win32 {
+            operation: "SetProcessWorkingSetSizeEx",
+            source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8007_0005_u32 as i32,
+            )),
+        }
+    }
+
+    #[test]
+    fn pin_sequence_trims_before_pinning() {
+        // The order is the point: emptying after pinning would ignore the
+        // hard floor, so the recorded call order must be trim, then pin,
+        // with no fallback when the pin holds.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = pin_sequence(
+            true,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect("sequence succeeds");
+        assert_eq!(*calls.borrow(), ["trim", "pin"]);
+        assert_eq!(outcome.trim, PinTrim::Trimmed);
+        assert!(outcome.pinned);
+        assert!(outcome.pin_error.is_none());
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = pin_sequence(
+            false,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect("sequence succeeds without trim");
+        assert_eq!(*calls.borrow(), ["pin"]);
+        assert_eq!(outcome.trim, PinTrim::NotRequested);
+        assert!(outcome.pinned);
+    }
+
+    #[test]
+    fn pin_sequence_falls_back_to_ceiling_only_on_win32_pin_error() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = pin_sequence(
+            true,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Err(win32_error())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect("fallback keeps the process limited");
+        assert_eq!(*calls.borrow(), ["trim", "pin", "fallback"]);
+        assert!(!outcome.pinned);
+        assert!(matches!(outcome.pin_error, Some(Error::Win32 { .. })));
+
+        // Errors the fallback would hit identically surface as themselves;
+        // the fallback never runs.
+        for pin_error in [
+            Error::PidReused {
+                pid: 1,
+                expected: 1,
+                actual: 2,
+            },
+            Error::InvalidLimit(0),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = pin_sequence(
+                false,
+                || Ok(()),
+                || Err(pin_error),
+                || {
+                    calls.borrow_mut().push("fallback");
+                    Ok(())
+                },
+            )
+            .expect_err("pin error surfaces directly");
+            assert!(matches!(
+                error,
+                Error::PidReused { .. } | Error::InvalidLimit(0)
+            ));
+            assert!(calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn pin_sequence_tolerates_trim_failure_and_surfaces_fallback_failure() {
+        let outcome = pin_sequence(true, || Err(win32_error()), || Ok(()), || Ok(()))
+            .expect("trim failure is best-effort");
+        assert_eq!(outcome.trim, PinTrim::TrimFailed);
+        assert!(outcome.pinned);
+
+        let error = pin_sequence(
+            false,
+            || Ok(()),
+            || Err(win32_error()),
+            || Err(Error::InvalidLimit(0)),
+        )
+        .expect_err("fallback failure surfaces");
+        assert!(matches!(error, Error::InvalidLimit(0)));
     }
 
     #[test]
