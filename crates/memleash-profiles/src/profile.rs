@@ -169,13 +169,6 @@ impl AppProfileBuilder {
         self.push_role(name, rule, Vec::new(), Some(config))
     }
 
-    /// Appends a classification-only role rule: it names the role but
-    /// carries no limits, so no placeholder [`RoleConfig`] is needed when
-    /// the caller owns the policy.
-    pub fn role_classified(self, name: impl Into<String>, rule: MatchRule) -> Self {
-        self.push_role(name, rule, Vec::new(), None)
-    }
-
     /// Appends a role rule that also extracts a sub-label via `sub_label`.
     pub fn role_with_sub(
         self,
@@ -189,8 +182,8 @@ impl AppProfileBuilder {
 
     /// Appends a role rule whose sub-label is the first of `sub_labels` that
     /// extracts one, so a value-derived label can fall back to a constant
-    /// marker label.
-    pub fn role_with_subs(
+    /// marker label. Internal: only the preset needs the cascade.
+    fn role_with_subs(
         self,
         name: impl Into<String>,
         rule: MatchRule,
@@ -198,27 +191,6 @@ impl AppProfileBuilder {
         config: RoleConfig,
     ) -> Self {
         self.push_role(name, rule, sub_labels.into_iter().collect(), Some(config))
-    }
-
-    /// Classification-only [`AppProfileBuilder::role_with_sub`]: sub-label
-    /// extraction without limits.
-    pub fn role_classified_with_sub(
-        self,
-        name: impl Into<String>,
-        rule: MatchRule,
-        sub_label: SubLabelRule,
-    ) -> Self {
-        self.role_classified_with_subs(name, rule, [sub_label])
-    }
-
-    /// Classification-only [`AppProfileBuilder::role_with_subs`].
-    pub fn role_classified_with_subs(
-        self,
-        name: impl Into<String>,
-        rule: MatchRule,
-        sub_labels: impl IntoIterator<Item = SubLabelRule>,
-    ) -> Self {
-        self.push_role(name, rule, sub_labels.into_iter().collect(), None)
     }
 
     fn push_role(
@@ -241,13 +213,6 @@ impl AppProfileBuilder {
     pub fn fallback(mut self, name: impl Into<String>, config: RoleConfig) -> Self {
         self.fallback_name = name.into();
         self.fallback_config = Some(config);
-        self
-    }
-
-    /// Classification-only fallback: names the role, carries no limits.
-    pub fn fallback_classified(mut self, name: impl Into<String>) -> Self {
-        self.fallback_name = name.into();
-        self.fallback_config = None;
         self
     }
 
