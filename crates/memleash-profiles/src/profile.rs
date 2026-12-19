@@ -394,6 +394,30 @@ mod tests {
                 .identity,
             "Renderer"
         );
+
+        // Flag matching is ASCII case-insensitive, constant marker included.
+        assert_eq!(
+            profile
+                .classify("Spotify.exe --TYPE=RENDERER", false, false)
+                .identity,
+            "Renderer"
+        );
+        assert_eq!(
+            profile
+                .classify("Spotify.exe --Type = Renderer", false, false)
+                .identity,
+            "Renderer"
+        );
+        assert_eq!(
+            profile
+                .classify(
+                    "Spotify.exe --type=renderer --EXTENSION-PROCESS",
+                    false,
+                    false
+                )
+                .identity,
+            "Renderer:ext"
+        );
     }
     #[test]
     fn classification_only_profiles_carry_no_limits() {
@@ -401,6 +425,7 @@ mod tests {
         let preset = AppProfile::chromium("Spotify.exe").classification_only();
         for cmd in [
             "Spotify.exe",
+            "Spotify.exe --type=utility --utility-sub-type=audio",
             "Spotify.exe --type=renderer --extension-process",
             "Spotify.exe --something-else",
         ] {
@@ -471,6 +496,15 @@ mod tests {
                 .classify("Spotify.exe --type-foo=bar", true, false)
                 .is_main
         );
-        assert!(profile.classify("", false, false).is_main);
+        assert!(
+            !profile
+                .classify("Spotify.exe --TYPE=renderer", false, false)
+                .is_main
+        );
+
+        // An unreadable command line degrades to empty: not principal, so
+        // an orphan helper cannot mask a tray-hidden main window.
+        assert!(!profile.classify("", false, false).is_main);
+        assert!(!profile.classify("   ", false, false).is_main);
     }
 }
