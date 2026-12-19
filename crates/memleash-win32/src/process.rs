@@ -266,6 +266,7 @@ pub struct PinOutcome {
 /// [`Error::PidReused`], or [`Error::Win32`] when pinning and any fallback fail.
 pub fn pin_working_set(target: ProcessId, limit_mb: u32, trim_first: bool) -> Result<PinOutcome> {
     pin_sequence(
+        limit_mb,
         trim_first,
         || empty_working_set(target),
         || set_working_set_limits(target, limit_mb, limit_mb),
@@ -274,11 +275,22 @@ pub fn pin_working_set(target: ProcessId, limit_mb: u32, trim_first: bool) -> Re
 }
 
 fn pin_sequence(
+    limit_mb: u32,
     trim_first: bool,
     trim: impl FnOnce() -> Result<()>,
     pin: impl FnOnce() -> Result<()>,
     ceiling_fallback: impl FnOnce() -> Result<()>,
 ) -> Result<PinOutcome> {
+    // Validate before any mutation: an invalid limit must not trim first
+    // and only then fail. This mirrors the checks the pin step itself
+    // runs, including the byte conversion and the fluid-gap addition.
+    if limit_mb == 0 {
+        return Err(Error::InvalidLimit(limit_mb));
+    }
+    (limit_mb as usize)
+        .checked_mul(1024 * 1024)
+        .and_then(|bytes| bytes.checked_add(HARD_LIMIT_GAP_PAGES * page_size()))
+        .ok_or(Error::InvalidLimit(limit_mb))?;
     let trim = if !trim_first {
         PinTrim::NotRequested
     } else if trim().is_ok() {
@@ -542,6 +554,7 @@ mod tests {
         // with no fallback when the pin holds.
         let calls = std::cell::RefCell::new(Vec::new());
         let outcome = pin_sequence(
+            24,
             true,
             || {
                 calls.borrow_mut().push("trim");
@@ -564,6 +577,7 @@ mod tests {
 
         let calls = std::cell::RefCell::new(Vec::new());
         let outcome = pin_sequence(
+            24,
             false,
             || {
                 calls.borrow_mut().push("trim");
@@ -588,6 +602,7 @@ mod tests {
     fn pin_sequence_falls_back_to_ceiling_only_on_win32_pin_error() {
         let calls = std::cell::RefCell::new(Vec::new());
         let outcome = pin_sequence(
+            24,
             true,
             || {
                 calls.borrow_mut().push("trim");
@@ -619,6 +634,7 @@ mod tests {
         ] {
             let calls = std::cell::RefCell::new(Vec::new());
             let error = pin_sequence(
+                24,
                 false,
                 || Ok(()),
                 || Err(pin_error),
@@ -638,12 +654,13 @@ mod tests {
 
     #[test]
     fn pin_sequence_tolerates_trim_failure_and_surfaces_fallback_failure() {
-        let outcome = pin_sequence(true, || Err(win32_error()), || Ok(()), || Ok(()))
+        let outcome = pin_sequence(24, true, || Err(win32_error()), || Ok(()), || Ok(()))
             .expect("trim failure is best-effort");
         assert_eq!(outcome.trim, PinTrim::TrimFailed);
         assert!(outcome.pinned);
 
         let error = pin_sequence(
+            24,
             false,
             || Ok(()),
             || Err(win32_error()),
