@@ -235,11 +235,8 @@ pub enum PinTrim {
 pub struct PinOutcome {
     /// What the optional trim step did.
     pub trim: PinTrim,
-    /// `true` when the hard floor and ceiling were pinned at the chosen
-    /// value; `false` when pinning was refused and only the ceiling-only
-    /// fallback limit is in effect.
-    pub pinned: bool,
-    /// Why pinning was refused, when the fallback had to be used.
+    /// Why pinning was refused, when the fallback had to be used; `None`
+    /// when the hard floor and ceiling were pinned at the chosen value.
     pub pin_error: Option<Error>,
 }
 
@@ -301,7 +298,6 @@ fn pin_sequence(
     match pin() {
         Ok(()) => Ok(PinOutcome {
             trim,
-            pinned: true,
             pin_error: None,
         }),
         Err(pin_error) if !matches!(pin_error, Error::Win32 { .. }) => Err(pin_error),
@@ -309,7 +305,6 @@ fn pin_sequence(
             ceiling_fallback()?;
             Ok(PinOutcome {
                 trim,
-                pinned: false,
                 pin_error: Some(pin_error),
             })
         }
@@ -576,7 +571,6 @@ mod tests {
         .expect("sequence succeeds");
         assert_eq!(*calls.borrow(), ["trim", "pin"]);
         assert_eq!(outcome.trim, PinTrim::Trimmed);
-        assert!(outcome.pinned);
         assert!(outcome.pin_error.is_none());
 
         let calls = std::cell::RefCell::new(Vec::new());
@@ -599,7 +593,7 @@ mod tests {
         .expect("sequence succeeds without trim");
         assert_eq!(*calls.borrow(), ["pin"]);
         assert_eq!(outcome.trim, PinTrim::NotRequested);
-        assert!(outcome.pinned);
+        assert!(outcome.pin_error.is_none());
     }
 
     #[test]
@@ -669,7 +663,6 @@ mod tests {
         )
         .expect("fallback keeps the process limited");
         assert_eq!(*calls.borrow(), ["trim", "pin", "fallback"]);
-        assert!(!outcome.pinned);
         assert!(matches!(outcome.pin_error, Some(Error::Win32 { .. })));
 
         // Errors the fallback would hit identically surface as themselves;
@@ -713,7 +706,7 @@ mod tests {
         let outcome = pin_sequence(24, true, || Err(win32_error()), || Ok(()), || Ok(()))
             .expect("trim failure is best-effort");
         assert_eq!(outcome.trim, PinTrim::TrimFailed);
-        assert!(outcome.pinned);
+        assert!(outcome.pin_error.is_none());
 
         let error = pin_sequence(
             24,
@@ -872,7 +865,7 @@ mod tests {
         );
         assert_eq!(pin_outcome.trim, PinTrim::Trimmed);
         assert!(
-            pin_outcome.pinned && pin_outcome.pin_error.is_none(),
+            pin_outcome.pin_error.is_none(),
             "expected pin_working_set to pin without fallback, got {pin_outcome:?}"
         );
         assert!(
