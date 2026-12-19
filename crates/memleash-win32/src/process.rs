@@ -628,8 +628,20 @@ pub fn command_line(target: ProcessId) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Tests that mutate this process's own working set must not run
+    /// concurrently: an accepted huge cap would replace the cycle test's
+    /// 16 MB cap mid-touch.
+    static OWN_WORKING_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn own_working_set() -> std::sync::MutexGuard<'static, ()> {
+        OWN_WORKING_SET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn rejects_zero_limit_and_reused_pid() {
+        let _guard = own_working_set();
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         assert!(matches!(cap(me, 0), Err(Error::InvalidLimit(0))));
         assert!(matches!(
@@ -682,6 +694,7 @@ mod tests {
                 "huge pin must fail as Win32, never ProcessGone: {error:?}"
             ),
         }
+        let _ = release(me);
 
         let stale = ProcessId {
             pid: me.pid,
@@ -1023,6 +1036,7 @@ mod tests {
 
     #[test]
     fn cap_trim_limits_and_release_cycle() {
+        let _guard = own_working_set();
         let me = ProcessId::from_pid(std::process::id()).expect("open current process");
         let page = page_size();
         let mut buf = vec![1u8; crate::utils::mb_to_bytes(48)];
