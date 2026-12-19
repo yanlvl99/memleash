@@ -194,6 +194,20 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 /// value overflows the byte conversion, or [`Error::OpenProcess`],
 /// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
 pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Result<()> {
+    let (min_bytes, max_bytes) = hard_limit_bytes(min_mb, max_mb)?;
+    set_working_set(
+        target,
+        min_bytes,
+        max_bytes,
+        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    )
+}
+
+/// Validates hard limits and converts them to bytes, adding the fluid
+/// gap to the ceiling when `min_mb == max_mb`. Shared by
+/// [`set_working_set_limits`] and the pre-trim check in `pin_sequence`,
+/// so both reject exactly the same values.
+fn hard_limit_bytes(min_mb: u32, max_mb: u32) -> Result<(usize, usize)> {
     if min_mb == 0 {
         return Err(Error::InvalidLimit(min_mb));
     }
@@ -211,12 +225,7 @@ pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Re
             .checked_add(HARD_LIMIT_GAP_PAGES * page_size())
             .ok_or(Error::InvalidLimit(max_mb))?;
     }
-    set_working_set(
-        target,
-        min_bytes,
-        max_bytes,
-        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
-    )
+    Ok((min_bytes, max_bytes))
 }
 
 /// What the optional trim step of [`pin_working_set`] did.
@@ -279,15 +288,8 @@ fn pin_sequence(
     ceiling_fallback: impl FnOnce() -> Result<()>,
 ) -> Result<PinOutcome> {
     // Validate before any mutation: an invalid limit must not trim first
-    // and only then fail. This mirrors the checks the pin step itself
-    // runs, including the byte conversion and the fluid-gap addition.
-    if limit_mb == 0 {
-        return Err(Error::InvalidLimit(limit_mb));
-    }
-    (limit_mb as usize)
-        .checked_mul(1024 * 1024)
-        .and_then(|bytes| bytes.checked_add(HARD_LIMIT_GAP_PAGES * page_size()))
-        .ok_or(Error::InvalidLimit(limit_mb))?;
+    // and only then fail. Same helper the pin step itself runs.
+    hard_limit_bytes(limit_mb, limit_mb)?;
     let trim = if !trim_first {
         PinTrim::NotRequested
     } else if trim().is_ok() {
