@@ -441,16 +441,18 @@ mod tests {
             "Renderer:ext"
         );
 
-        // Builder without placeholder limits, fallback included.
+        // A custom builder profile stripped the same way, fallback included.
         let custom = AppProfile::builder("custom.exe")
-            .role_classified_with_sub(
+            .role_with_sub(
                 "Worker",
                 MatchRule::cmd_contains("--worker"),
                 SubLabelRule::flag_value("--worker-id", "#"),
+                RoleConfig::new(8, 32),
             )
-            .role_classified("Main", MatchRule::IsRoot)
-            .fallback_classified("Idle")
-            .build();
+            .role("Main", MatchRule::IsRoot, RoleConfig::new(4, 38))
+            .fallback("Idle", RoleConfig::new(4, 16))
+            .build()
+            .classification_only();
         let worker = custom.classify("custom.exe --worker --worker-id=3", false, false);
         assert_eq!(worker.identity, "Worker:#3");
         assert_eq!(worker.config, None);
