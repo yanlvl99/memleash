@@ -418,4 +418,45 @@ mod tests {
             "Renderer"
         );
     }
+    #[test]
+    fn classification_only_profiles_carry_no_limits() {
+        // Preset stripped of limits: same classification, no config anywhere.
+        let preset = AppProfile::chromium("Spotify.exe").classification_only();
+        for cmd in [
+            "Spotify.exe",
+            "Spotify.exe --type=renderer --extension-process",
+            "Spotify.exe --something-else",
+        ] {
+            let class = preset.classify(cmd, cmd == "Spotify.exe", false);
+            assert_eq!(class.config, None, "{cmd}");
+        }
+        assert_eq!(
+            preset
+                .classify(
+                    "Spotify.exe --type=renderer --extension-process",
+                    false,
+                    false
+                )
+                .identity,
+            "Renderer:ext"
+        );
+
+        // Builder without placeholder limits, fallback included.
+        let custom = AppProfile::builder("custom.exe")
+            .role_classified_with_sub(
+                "Worker",
+                MatchRule::cmd_contains("--worker"),
+                SubLabelRule::flag_value("--worker-id", "#"),
+            )
+            .role_classified("Main", MatchRule::IsRoot)
+            .fallback_classified("Idle")
+            .build();
+        let worker = custom.classify("custom.exe --worker --worker-id=3", false, false);
+        assert_eq!(worker.identity, "Worker:#3");
+        assert_eq!(worker.config, None);
+        assert_eq!(custom.classify("custom.exe", true, false).identity, "Main");
+        let idle = custom.classify("custom.exe", false, false);
+        assert_eq!(idle.identity, "Idle");
+        assert_eq!(idle.config, None);
+    }
 }

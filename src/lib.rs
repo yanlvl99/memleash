@@ -259,6 +259,28 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_actions_skip_processes_without_config() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let mut classified = fake_scanned(me, RoleConfig::new(4, 32));
+        classified.config = None;
+        let snap = AppSnapshot {
+            exe_name: "test.exe".to_string(),
+            window_state: WindowState::NotFound,
+            window: None,
+            active_audio_pids: HashSet::new(),
+            audio_available: true,
+            processes: vec![classified],
+            skipped_processes: 0,
+        };
+
+        for report in [snap.cap_all(true), snap.empty_all(), snap.release_all()] {
+            assert_eq!(report.skipped, 1);
+            assert_eq!(report.succeeded, 0);
+            assert!(report.is_ok());
+        }
+    }
+
+    #[test]
     fn scan_finds_current_process_and_handles_missing_exe() {
         let exe = std::env::current_exe().expect("current_exe");
         let name = exe
