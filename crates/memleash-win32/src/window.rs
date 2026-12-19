@@ -290,6 +290,19 @@ mod tests {
         let (state, rep) = classify_windows(&visible_and_minimized, false);
         assert_eq!(state, WindowState::BackgroundVisible);
         assert_eq!(rep.map(|w| w.hwnd), Some(13));
+
+        // A small minimized window represents the app over a larger
+        // hidden non-iconic one.
+        let minimized_and_hidden = [win(15, false, true, 100), win(16, false, false, 9_000)];
+        let (state, rep) = classify_windows(&minimized_and_hidden, false);
+        assert_eq!(state, WindowState::Minimized);
+        assert_eq!(rep.map(|w| w.hwnd), Some(15));
+
+        // Between visible windows, the largest one represents the app.
+        let visible_pair = [win(17, true, false, 100), win(18, true, false, 9_000)];
+        let (state, rep) = classify_windows(&visible_pair, false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(18));
     }
 
     struct TestWindow(HWND);
