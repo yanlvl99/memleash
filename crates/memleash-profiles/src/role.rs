@@ -76,7 +76,8 @@ pub enum MatchRule {
     /// A `--flag=value` pattern instead matches that flag with any spacing
     /// around `=` (or a space instead of `=`), and the flag's value only has
     /// to start with `value`, so `--utility-sub-type=audio` also matches
-    /// `--utility-sub-type = audio.mojom.AudioService`.
+    /// `--utility-sub-type = audio.mojom.AudioService`. Every occurrence of
+    /// the flag is tested, so a repeated flag matches if any occurrence does.
     CmdContains(String),
     /// Matches unconditionally.
     Any,
@@ -162,26 +163,51 @@ fn cmd_contains(cmd: &str, pattern: &str) -> bool {
     if let Some((flag, value)) = pattern.split_once('=') {
         let (flag, value) = (flag.trim(), value.trim());
         if flag.starts_with("--") && !flag.contains(char::is_whitespace) && !value.is_empty() {
-            return extract_flag_value(cmd, flag).is_some_and(|actual| {
-                actual
-                    .to_ascii_lowercase()
-                    .starts_with(&value.to_ascii_lowercase())
-            });
+            // A repeated flag matches if any occurrence does, like the
+            // substring matching this replaced.
+            return flag_occurrences(cmd, flag)
+                .into_iter()
+                .flatten()
+                .any(|actual| {
+                    actual
+                        .to_ascii_lowercase()
+                        .starts_with(&value.to_ascii_lowercase())
+                });
         }
     }
     cmd.to_ascii_lowercase()
         .contains(&pattern.to_ascii_lowercase())
 }
 
-fn extract_flag_value(cmd: &str, flag: &str) -> Option<String> {
+/// Values of every occurrence of `flag` in `cmd`, in order. An occurrence
+/// is the flag followed by `=` or whitespace (any spacing around the `=`,
+/// or a space instead of it), so `--type-foo` is not an occurrence of
+/// `--type`. The value is `None` when the switch carries none (`--type=`
+/// at the end of the command line).
+fn flag_occurrences(cmd: &str, flag: &str) -> Vec<Option<String>> {
     let lower = cmd.to_ascii_lowercase();
     let lower_flag = flag.to_ascii_lowercase();
-    let index = lower.find(&lower_flag)?;
-    let after = cmd[index + lower_flag.len()..].trim_start();
-    let after = after.strip_prefix('=').unwrap_or(after).trim_start();
-    let token = after.split_whitespace().next()?;
-    let token = token.trim_matches('"');
-    (!token.is_empty()).then(|| token.to_string())
+    let mut occurrences = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = lower[search_from..].find(&lower_flag) {
+        let after_flag = search_from + offset + lower_flag.len();
+        search_from = after_flag;
+        let rest = &cmd[after_flag..];
+        if !rest.starts_with(|c: char| c == '=' || c.is_whitespace()) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let token = rest.split_whitespace().next().map(|t| t.trim_matches('"'));
+        occurrences.push(token.filter(|t| !t.is_empty()).map(str::to_string));
+    }
+    occurrences
+}
+
+/// The first occurrence's value: sub-label extraction stays
+/// first-occurrence, unlike [`cmd_contains`].
+fn extract_flag_value(cmd: &str, flag: &str) -> Option<String> {
+    flag_occurrences(cmd, flag).into_iter().next().flatten()
 }
 
 #[cfg(test)]
