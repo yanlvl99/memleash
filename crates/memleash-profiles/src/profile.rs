@@ -437,4 +437,39 @@ mod tests {
         assert_eq!(idle.identity, "Idle");
         assert_eq!(idle.config, None);
     }
+
+    #[test]
+    fn is_main_is_principal_not_tree_root() {
+        let profile = AppProfile::chromium("Spotify.exe");
+
+        // The principal carries no `--type`, even while holding audio.
+        assert!(profile.classify("Spotify.exe", true, false).is_main);
+        let audio_main = profile.classify("Spotify.exe", true, true);
+        assert_eq!(audio_main.identity, "Audio");
+        assert!(audio_main.is_main);
+
+        // An orphan helper is a tree root (and classifies Main by the
+        // IsRoot rule) but is not the principal.
+        let orphan = profile.classify("Spotify.exe --type=renderer", true, false);
+        assert_eq!(orphan.identity, "Main");
+        assert!(!orphan.is_main);
+
+        // Spaced spellings are child types too; a longer flag is not.
+        assert!(
+            !profile
+                .classify("Spotify.exe --type = gpu-process", false, false)
+                .is_main
+        );
+        assert!(
+            !profile
+                .classify("Spotify.exe --type utility", false, false)
+                .is_main
+        );
+        assert!(
+            profile
+                .classify("Spotify.exe --type-foo=bar", true, false)
+                .is_main
+        );
+        assert!(profile.classify("", false, false).is_main);
+    }
 }
