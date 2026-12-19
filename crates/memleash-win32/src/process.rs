@@ -75,7 +75,7 @@ impl ProcessId {
 impl ProcessHandle {
     fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         let handle = unsafe { OpenProcess(access, false, pid) }
-            .map_err(|source| Error::OpenProcess { pid, source })?;
+            .map_err(|source| Error::from_open_process(pid, source))?;
         Ok(Self(handle))
     }
 
@@ -104,7 +104,12 @@ impl ProcessHandle {
 
     fn open_verified(target: ProcessId, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         let handle = Self::open(target.pid, access)?;
-        let actual = handle.creation_time()?;
+        let actual = handle.creation_time().map_err(|error| match error {
+            Error::Win32 { operation, source } => {
+                Error::from_verified_operation(target.pid, operation, source)
+            }
+            other => other,
+        })?;
         if actual != target.creation_time {
             return Err(Error::PidReused {
                 pid: target.pid,
@@ -137,10 +142,8 @@ fn page_size() -> usize {
 pub fn empty_working_set(target: ProcessId) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe { EmptyWorkingSet(handle.0) }.map_err(|source| Error::Win32 {
-        operation: "EmptyWorkingSet",
-        source,
-    })?;
+    unsafe { EmptyWorkingSet(handle.0) }
+        .map_err(|source| Error::from_verified_operation(target.pid, "EmptyWorkingSet", source))?;
     Ok(())
 }
 
@@ -262,8 +265,10 @@ pub struct PinOutcome {
 /// when pinning fails with [`Error::Win32`]; an error that would fail the
 /// fallback identically ([`Error::PidReused`], [`Error::InvalidLimit`],
 /// [`Error::OpenProcess`]) surfaces directly instead of being masked by a
-/// second failure. A fallback failure is returned as the error; a trim
-/// failure is not, and is reported in [`PinOutcome::trim`]. Use [`release`]
+/// second failure; [`Error::ProcessGone`] surfaces directly too, since a
+/// process that exited cannot be capped either. A fallback failure is
+/// returned as the error; a trim failure is not, and is reported in
+/// [`PinOutcome::trim`]. Use [`release`]
 /// to return to the Windows default soft limits.
 ///
 /// # Errors
@@ -322,10 +327,7 @@ fn set_working_set(
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
     unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }.map_err(
-        |source| Error::Win32 {
-            operation: "SetProcessWorkingSetSizeEx",
-            source,
-        },
+        |source| Error::from_verified_operation(target.pid, "SetProcessWorkingSetSizeEx", source),
     )?;
     Ok(())
 }
