@@ -71,7 +71,7 @@ impl ProcessId {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OpenProcess`] if the process cannot be opened, or [`Error::Win32`] if `GetProcessTimes` fails.
+    /// Returns [`Error::ProcessGone`] if the PID does not exist, [`Error::OpenProcess`] if it cannot be opened, or [`Error::Win32`] if `GetProcessTimes` fails.
     pub fn from_pid(pid: u32) -> Result<Self> {
         let handle = ProcessHandle::open(pid, PROCESS_QUERY_INFORMATION)?;
         let creation_time = handle.creation_time()?;
@@ -145,7 +145,8 @@ fn page_size() -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
 pub fn empty_working_set(target: ProcessId) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
@@ -160,7 +161,12 @@ pub fn empty_working_set(target: ProcessId) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`Error::InvalidLimit`] if `max_mb == 0`, or [`Error::OpenProcess`],
-/// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
+/// [`Error::ProcessGone`] if the process exited before the call,
+/// [`Error::PidReused`], or [`Error::Win32`] on OS failure. A limit Windows
+/// itself rejects (for example, larger than the machine can grant) is
+/// [`Error::Win32`], never [`Error::ProcessGone`]: the set call reports
+/// both as `ERROR_INVALID_PARAMETER`, so only a process already gone
+/// before the call is named gone.
 pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
     if max_mb == 0 {
         return Err(Error::InvalidLimit(max_mb));
@@ -172,6 +178,7 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
         min_bytes,
         max_bytes,
         QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+        false,
     )
 }
 
@@ -202,7 +209,10 @@ pub fn cap(target: ProcessId, max_mb: u32) -> Result<()> {
 ///
 /// Returns [`Error::InvalidLimit`] if `min_mb == 0`, if `max_mb < min_mb`, or if a
 /// value overflows the byte conversion, or [`Error::OpenProcess`],
-/// [`Error::PidReused`], or [`Error::Win32`] on OS failure.
+/// [`Error::ProcessGone`] if the process exited before the call,
+/// [`Error::PidReused`], or [`Error::Win32`] on OS failure. As in [`cap`],
+/// a limit Windows itself rejects is [`Error::Win32`], never
+/// [`Error::ProcessGone`].
 pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Result<()> {
     let (min_bytes, max_bytes) = hard_limit_bytes(min_mb, max_mb)?;
     set_working_set(
@@ -210,6 +220,7 @@ pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Re
         min_bytes,
         max_bytes,
         QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+        false,
     )
 }
 
@@ -281,6 +292,7 @@ pub struct PinOutcome {
 /// # Errors
 ///
 /// Returns [`Error::InvalidLimit`] if `limit_mb == 0`, or [`Error::OpenProcess`],
+/// [`Error::ProcessGone`] if the process exited before pinning,
 /// [`Error::PidReused`], or [`Error::Win32`] when pinning and any fallback fail.
 pub fn pin_working_set(target: ProcessId, limit_mb: u32, trim_first: bool) -> Result<PinOutcome> {
     pin_sequence(
@@ -325,18 +337,34 @@ fn pin_sequence(
     }
 }
 
+/// `map_gone` is only for calls whose limits are fixed and known-valid
+/// ([`release`]): there `ERROR_INVALID_PARAMETER` can only mean the
+/// process exited. With caller-supplied limits the same code also means
+/// Windows rejected the limit itself, so it stays [`Error::Win32`] rather
+/// than claiming a live process is gone.
 fn set_working_set(
     target: ProcessId,
     min_bytes: usize,
     max_bytes: usize,
     flags: SETPROCESSWORKINGSETSIZEEX_FLAGS,
+    map_gone: bool,
 ) -> Result<()> {
     let handle =
         ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA)?;
-    unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }.map_err(
-        |source| Error::from_verified_operation(target.pid, "SetProcessWorkingSetSizeEx", source),
-    )?;
+    unsafe { SetProcessWorkingSetSizeEx(handle.0, min_bytes, max_bytes, flags) }
+        .map_err(|source| set_working_set_error(target.pid, source, map_gone))?;
     Ok(())
+}
+
+fn set_working_set_error(pid: u32, source: windows::core::Error, map_gone: bool) -> Error {
+    if map_gone {
+        Error::from_verified_operation(pid, "SetProcessWorkingSetSizeEx", source)
+    } else {
+        Error::Win32 {
+            operation: "SetProcessWorkingSetSizeEx",
+            source,
+        }
+    }
 }
 
 /// Restores `target` to Windows default soft working-set limits (50 / 345 pages, hard max disabled)
@@ -344,7 +372,8 @@ fn set_working_set(
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`].
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
 pub fn release(target: ProcessId) -> Result<()> {
     let page = page_size();
     set_working_set(
@@ -352,6 +381,7 @@ pub fn release(target: ProcessId) -> Result<()> {
         DEFAULT_MIN_PAGES * page,
         DEFAULT_MAX_PAGES * page,
         QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        true,
     )
 }
 
@@ -368,8 +398,9 @@ pub fn release(target: ProcessId) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::OpenProcess`], [`Error::PidReused`], or [`Error::Win32`]
-/// if the base memory counters cannot be read.
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`] if the base memory counters
+/// cannot be read.
 pub fn inspect(target: ProcessId) -> Result<ProcessMetrics> {
     let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION)?;
     let (_, cpu_time_ms) = handle.times()?;
@@ -537,7 +568,7 @@ fn classify_wait(outcome: windows::Win32::Foundation::WAIT_EVENT) -> Option<bool
 /// # Errors
 ///
 /// Returns [`Error::OpenProcess`] (requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`),
-/// [`Error::PidReused`], or [`Error::Win32`].
+/// [`Error::ProcessGone`], [`Error::PidReused`], or [`Error::Win32`].
 pub fn command_line(target: ProcessId) -> Result<String> {
     let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
 

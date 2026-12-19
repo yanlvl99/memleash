@@ -70,9 +70,9 @@ impl Error {
 
     /// Maps a failure of an operation on an identity-verified process:
     /// the same gone codes mean the process exited after verification.
-    /// Callers only use this where the operation's own parameters are
-    /// already validated, so `ERROR_INVALID_PARAMETER` cannot mean a bad
-    /// argument from the caller.
+    /// Callers only use this where the operation takes no caller-supplied
+    /// parameters Windows could reject (or fixed, known-valid ones), so
+    /// `ERROR_INVALID_PARAMETER` cannot mean a bad argument.
     pub(crate) fn from_verified_operation(
         pid: u32,
         operation: &'static str,
