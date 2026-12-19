@@ -73,6 +73,10 @@ pub enum MatchRule {
     /// Matches the root process of the application's process tree.
     IsRoot,
     /// Matches when the command line contains the given substring (ASCII case-insensitive).
+    /// A `--flag=value` pattern instead matches that flag with any spacing
+    /// around `=` (or a space instead of `=`), and the flag's value only has
+    /// to start with `value`, so `--utility-sub-type=audio` also matches
+    /// `--utility-sub-type = audio.mojom.AudioService`.
     CmdContains(String),
     /// Matches unconditionally.
     Any,
@@ -89,9 +93,7 @@ impl MatchRule {
         match self {
             Self::IsAudio => is_audio,
             Self::IsRoot => is_root,
-            Self::CmdContains(pattern) => cmd
-                .to_ascii_lowercase()
-                .contains(&pattern.to_ascii_lowercase()),
+            Self::CmdContains(pattern) => cmd_contains(cmd, pattern),
             Self::Any => true,
         }
     }
@@ -105,6 +107,10 @@ pub enum SubLabelRule {
     /// Extracts a flag's value and takes the lowercased segment before `separator`
     /// (for example, `--utility-sub-type=network.mojom.NetworkService` -> `network`).
     FlagHead { flag: String, separator: char },
+    /// Yields the fixed `label` when `marker` appears in the command line
+    /// (ASCII case-insensitive), for processes identified by a marker flag
+    /// rather than a value (for example, `--extension-process` -> `ext`).
+    Constant { marker: String, label: String },
 }
 
 impl SubLabelRule {
@@ -124,6 +130,14 @@ impl SubLabelRule {
         }
     }
 
+    /// Shorthand for [`SubLabelRule::Constant`].
+    pub fn constant(marker: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::Constant {
+            marker: marker.into(),
+            label: label.into(),
+        }
+    }
+
     /// Extracts the sub-label from `cmd`, or returns `None` if the flag is absent or empty.
     pub fn extract(&self, cmd: &str) -> Option<String> {
         match self {
@@ -136,8 +150,27 @@ impl SubLabelRule {
                 let head = value.split(*separator).next().unwrap_or("").trim();
                 (!head.is_empty()).then(|| head.to_ascii_lowercase())
             }
+            Self::Constant { marker, label } => cmd
+                .to_ascii_lowercase()
+                .contains(&marker.to_ascii_lowercase())
+                .then(|| label.clone()),
         }
     }
+}
+
+fn cmd_contains(cmd: &str, pattern: &str) -> bool {
+    if let Some((flag, value)) = pattern.split_once('=') {
+        let (flag, value) = (flag.trim(), value.trim());
+        if flag.starts_with("--") && !flag.contains(char::is_whitespace) && !value.is_empty() {
+            return extract_flag_value(cmd, flag).is_some_and(|actual| {
+                actual
+                    .to_ascii_lowercase()
+                    .starts_with(&value.to_ascii_lowercase())
+            });
+        }
+    }
+    cmd.to_ascii_lowercase()
+        .contains(&pattern.to_ascii_lowercase())
 }
 
 fn extract_flag_value(cmd: &str, flag: &str) -> Option<String> {

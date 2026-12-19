@@ -7,7 +7,7 @@ use crate::role::{MatchRule, RoleConfig, SubLabelRule};
 struct RoleDefinition {
     name: String,
     rule: MatchRule,
-    sub_label: Option<SubLabelRule>,
+    sub_labels: Vec<SubLabelRule>,
     config: RoleConfig,
 }
 
@@ -54,9 +54,12 @@ impl AppProfile {
 
     /// Preset for Chromium, Electron, and CEF applications (Chrome, Edge, Discord, Spotify, VS Code).
     ///
-    /// Rules are evaluated in order: active audio (`Audio`), `audio.mojom.audioservice` (`Audio`),
-    /// root process (`Main`), `--type=renderer` (`Renderer:#<id>`), `--type=gpu-process` (`GPU`),
-    /// `--type=utility` (`Utility:<service>`), `crashpad` (`Crashpad`), and fallback (`Helper`).
+    /// Rules are evaluated in order: active audio (`Audio`), the audio-service
+    /// tokens (`Audio`), root process (`Main`), `--type=renderer`
+    /// (`Renderer:#<id>`, or `Renderer:ext` for `--extension-process` without a
+    /// client id), `--type=gpu-process` (`GPU`), `--type=utility`
+    /// (`Utility:<service>`), `crashpad` (`Crashpad`), and fallback (`Helper`).
+    /// Flag patterns match any spacing around `=`.
     pub fn chromium(exe_name: impl Into<String>) -> Self {
         Self::builder(exe_name)
             .role("Audio", MatchRule::IsAudio, RoleConfig::new(25, 60))
@@ -65,11 +68,24 @@ impl AppProfile {
                 MatchRule::cmd_contains("audio.mojom.audioservice"),
                 RoleConfig::new(25, 60),
             )
+            .role(
+                "Audio",
+                MatchRule::cmd_contains("--utility-sub-type=audio"),
+                RoleConfig::new(25, 60),
+            )
+            .role(
+                "Audio",
+                MatchRule::cmd_contains("audio-service"),
+                RoleConfig::new(25, 60),
+            )
             .role("Main", MatchRule::IsRoot, RoleConfig::new(4, 38))
-            .role_with_sub(
+            .role_with_subs(
                 "Renderer",
                 MatchRule::cmd_contains("--type=renderer"),
-                SubLabelRule::flag_value("--renderer-client-id", "#"),
+                [
+                    SubLabelRule::flag_value("--renderer-client-id", "#"),
+                    SubLabelRule::constant("--extension-process", "ext"),
+                ],
                 RoleConfig::new(4, 52),
             )
             .role(
@@ -103,7 +119,7 @@ impl AppProfile {
     pub fn classify(&self, cmd: &str, is_root: bool, is_audio: bool) -> Classification<'_> {
         for def in &self.roles {
             if def.rule.matches(cmd, is_root, is_audio) {
-                let sub_label = def.sub_label.as_ref().and_then(|rule| rule.extract(cmd));
+                let sub_label = def.sub_labels.iter().find_map(|rule| rule.extract(cmd));
                 let identity = match &sub_label {
                     Some(sub) => format!("{}:{sub}", def.name),
                     None => def.name.clone(),
@@ -141,7 +157,7 @@ impl AppProfileBuilder {
         self.roles.push(RoleDefinition {
             name: name.into(),
             rule,
-            sub_label: None,
+            sub_labels: Vec::new(),
             config,
         });
         self
@@ -149,16 +165,29 @@ impl AppProfileBuilder {
 
     /// Appends a role rule that also extracts a sub-label via `sub_label`.
     pub fn role_with_sub(
-        mut self,
+        self,
         name: impl Into<String>,
         rule: MatchRule,
         sub_label: SubLabelRule,
         config: RoleConfig,
     ) -> Self {
+        self.role_with_subs(name, rule, [sub_label], config)
+    }
+
+    /// Appends a role rule whose sub-label is the first of `sub_labels` that
+    /// extracts one, so a value-derived label can fall back to a constant
+    /// marker label.
+    pub fn role_with_subs(
+        mut self,
+        name: impl Into<String>,
+        rule: MatchRule,
+        sub_labels: impl IntoIterator<Item = SubLabelRule>,
+        config: RoleConfig,
+    ) -> Self {
         self.roles.push(RoleDefinition {
             name: name.into(),
             rule,
-            sub_label: Some(sub_label),
+            sub_labels: sub_labels.into_iter().collect(),
             config,
         });
         self
