@@ -2,9 +2,11 @@
 // Copyright (C) 2026 yanlvl99
 
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
@@ -17,8 +19,11 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PEB, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION,
-    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_VM_READ, RTL_USER_PROCESS_PARAMETERS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
+    RTL_USER_PROCESS_PARAMETERS, TerminateProcess, WaitForSingleObject,
 };
+use windows::core::PWSTR;
 
 use crate::error::{Error, Result};
 
@@ -434,6 +439,73 @@ fn read_remote_struct<T: Default>(handle: HANDLE, address: *const c_void) -> Res
         source,
     })?;
     Ok(value)
+}
+
+/// Returns the full image path of the verified process `target` via
+/// [`QueryFullProcessImageNameW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew).
+///
+/// Identity is revalidated on the same handle the path is read from, so a
+/// recycled PID yields [`Error::PidReused`] instead of another process's
+/// path. Opens with `PROCESS_QUERY_LIMITED_INFORMATION` only.
+///
+/// # Errors
+///
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
+pub fn image_path(target: ProcessId) -> Result<PathBuf> {
+    let handle = ProcessHandle::open_verified(target, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // Long paths can reach 32k UTF-16 code units.
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .map_err(|source| Error::Win32 {
+        operation: "QueryFullProcessImageNameW",
+        source,
+    })?;
+    Ok(PathBuf::from(String::from_utf16_lossy(
+        &buffer[..length as usize],
+    )))
+}
+
+/// Terminates the verified process `target` with `exit_code` via
+/// [`TerminateProcess`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess),
+/// then waits up to `wait` for it to exit on the same handle.
+///
+/// Identity is revalidated on the handle that is terminated, so a recycled
+/// PID yields [`Error::PidReused`] and the new process is never touched.
+/// Returns `true` when the process exited within `wait`, `false` when it
+/// was still running after it.
+///
+/// # Errors
+///
+/// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
+/// [`Error::PidReused`], or [`Error::Win32`].
+pub fn terminate(target: ProcessId, exit_code: u32, wait: Duration) -> Result<bool> {
+    let handle = ProcessHandle::open_verified(
+        target,
+        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+    )?;
+    unsafe { TerminateProcess(handle.0, exit_code) }
+        .map_err(|source| Error::from_verified_operation(target.pid, "TerminateProcess", source))?;
+    let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+    let outcome = unsafe { WaitForSingleObject(handle.0, wait_ms) };
+    if outcome == WAIT_OBJECT_0 {
+        Ok(true)
+    } else if outcome == WAIT_TIMEOUT {
+        Ok(false)
+    } else {
+        Err(Error::Win32 {
+            operation: "WaitForSingleObject",
+            source: windows::core::Error::from_hresult(windows::core::HRESULT(outcome.0 as i32)),
+        })
+    }
 }
 
 /// Reads `target`'s command line from its remote PEB via `NtQueryInformationProcess` and `ReadProcessMemory`.
