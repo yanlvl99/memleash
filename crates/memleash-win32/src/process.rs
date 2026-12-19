@@ -219,6 +219,91 @@ pub fn set_working_set_limits(target: ProcessId, min_mb: u32, max_mb: u32) -> Re
     )
 }
 
+/// What the optional trim step of [`pin_working_set`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinTrim {
+    /// No trim was requested, so none ran.
+    NotRequested,
+    /// The working set was emptied before the limit was applied.
+    Trimmed,
+    /// The trim was requested but failed; the limit was still applied.
+    TrimFailed,
+}
+
+/// Outcome of [`pin_working_set`].
+#[derive(Debug)]
+pub struct PinOutcome {
+    /// What the optional trim step did.
+    pub trim: PinTrim,
+    /// `true` when the hard floor and ceiling were pinned at the chosen
+    /// value; `false` when pinning was refused and only the ceiling-only
+    /// fallback limit is in effect.
+    pub pinned: bool,
+    /// Why pinning was refused, when the fallback had to be used.
+    pub pin_error: Option<Error>,
+}
+
+/// Pins `target`'s working set to `limit_mb` MiB: optional trim first, then
+/// hard floor and ceiling at the same value via [`set_working_set_limits`],
+/// then a ceiling-only [`cap`] fallback if pinning is refused.
+///
+/// The order is load-bearing. [`empty_working_set`] ignores a hard floor, so
+/// trimming after pinning would empty the process anyway; trimming first
+/// releases the pages and the pinned limits then bound how far the working
+/// set grows back. Windows can also refuse the hard-floor reservation
+/// itself, in which case the fallback keeps the process limited by the
+/// ceiling alone instead of leaving it unlimited. The fallback only runs
+/// when pinning fails with [`Error::Win32`]; an error that would fail the
+/// fallback identically ([`Error::PidReused`], [`Error::InvalidLimit`],
+/// [`Error::OpenProcess`]) surfaces directly instead of being masked by a
+/// second failure. A fallback failure is returned as the error; a trim
+/// failure is not, and is reported in [`PinOutcome::trim`]. Use [`release`]
+/// to return to the Windows default soft limits.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidLimit`] if `limit_mb == 0`, or [`Error::OpenProcess`],
+/// [`Error::PidReused`], or [`Error::Win32`] when pinning and any fallback fail.
+pub fn pin_working_set(target: ProcessId, limit_mb: u32, trim_first: bool) -> Result<PinOutcome> {
+    pin_sequence(
+        trim_first,
+        || empty_working_set(target),
+        || set_working_set_limits(target, limit_mb, limit_mb),
+        || cap(target, limit_mb),
+    )
+}
+
+fn pin_sequence(
+    trim_first: bool,
+    trim: impl FnOnce() -> Result<()>,
+    pin: impl FnOnce() -> Result<()>,
+    ceiling_fallback: impl FnOnce() -> Result<()>,
+) -> Result<PinOutcome> {
+    let trim = if !trim_first {
+        PinTrim::NotRequested
+    } else if trim().is_ok() {
+        PinTrim::Trimmed
+    } else {
+        PinTrim::TrimFailed
+    };
+    match pin() {
+        Ok(()) => Ok(PinOutcome {
+            trim,
+            pinned: true,
+            pin_error: None,
+        }),
+        Err(pin_error) if !matches!(pin_error, Error::Win32 { .. }) => Err(pin_error),
+        Err(pin_error) => {
+            ceiling_fallback()?;
+            Ok(PinOutcome {
+                trim,
+                pinned: false,
+                pin_error: Some(pin_error),
+            })
+        }
+    }
+}
+
 fn set_working_set(
     target: ProcessId,
     min_bytes: usize,
