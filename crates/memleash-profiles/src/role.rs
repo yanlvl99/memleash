@@ -243,6 +243,18 @@ mod tests {
             false,
             false
         ));
+
+        // A repeated flag matches on any occurrence, not just the first,
+        // and a longer flag sharing the prefix does not block the real one.
+        assert!(renderer.matches("app.exe --type=gpu-process --type=renderer", false, false));
+        assert!(audio.matches(
+            "app.exe --utility-sub-type=network.mojom.NetworkService --utility-sub-type=audio",
+            false,
+            false
+        ));
+        assert!(renderer.matches("app.exe --type-foo=renderer --type=renderer", false, false));
+        assert!(!renderer.matches("app.exe --type-foo=renderer", false, false));
+        assert!(!renderer.matches("app.exe --type=gpu-process --type=utility", false, false));
     }
 
     #[test]
