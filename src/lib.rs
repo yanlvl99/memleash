@@ -369,6 +369,52 @@ mod tests {
     }
 
     #[test]
+    fn scan_discovery_marks_tree_root_and_main() {
+        let me = ProcessId::from_pid(std::process::id()).expect("current ProcessId");
+        let exe_name = std::env::current_exe()
+            .expect("current_exe")
+            .file_name()
+            .expect("exe file name")
+            .to_string_lossy()
+            .into_owned();
+        let profile = AppProfile::single(exe_name.clone(), RoleConfig::new(4, 32));
+        // Same live process twice: once with its parent inside the
+        // discovery, once with the parent outside it.
+        let discovery = ProcessDiscovery {
+            processes: vec![
+                ProcessInfo {
+                    id: me,
+                    parent_pid: me.pid,
+                    exe_name: exe_name.clone(),
+                },
+                ProcessInfo {
+                    id: me,
+                    parent_pid: u32::MAX,
+                    exe_name,
+                },
+            ],
+            skipped: 0,
+        };
+
+        let snap = scan_discovery(&profile, discovery);
+
+        let child = snap
+            .processes
+            .iter()
+            .find(|p| p.info.parent_pid == me.pid)
+            .expect("entry with parent inside");
+        assert!(!child.is_root, "parent inside the discovery is not a root");
+        let root = snap
+            .processes
+            .iter()
+            .find(|p| p.info.parent_pid == u32::MAX)
+            .expect("entry with parent outside");
+        assert!(root.is_root);
+        // The test binary's command line carries no `--type` switch.
+        assert!(child.is_main && root.is_main);
+    }
+
+    #[test]
     fn descendant_pids_walks_only_the_root_tree() {
         // 1 -> 2 -> 4, 1 -> 3; 9 -> 10 is an orphan tree.
         let processes = [(1, 0), (2, 1), (3, 1), (4, 2), (9, 0), (10, 9)];
