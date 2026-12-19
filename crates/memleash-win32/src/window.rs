@@ -275,6 +275,21 @@ mod tests {
             classify_windows(&iconic_off_screen, false).0,
             WindowState::Minimized
         );
+
+        // On screen and not iconic is visible even with zero area: no
+        // area floor in the rule.
+        let zero_area_visible = [win(12, true, false, 0)];
+        assert_eq!(
+            classify_windows(&zero_area_visible, false).0,
+            WindowState::BackgroundVisible
+        );
+
+        // A small visible window represents the app over a larger
+        // minimized one.
+        let visible_and_minimized = [win(13, true, false, 100), win(14, false, true, 9_000)];
+        let (state, rep) = classify_windows(&visible_and_minimized, false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(13));
     }
 
     struct TestWindow(HWND);

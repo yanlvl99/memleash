@@ -526,6 +526,10 @@ mod tests {
             pin_working_set(me, 0, false),
             Err(Error::InvalidLimit(0))
         ));
+        assert!(matches!(
+            pin_working_set(me, 0, true),
+            Err(Error::InvalidLimit(0))
+        ));
 
         let stale = ProcessId {
             pid: me.pid,
@@ -599,6 +603,52 @@ mod tests {
     }
 
     #[test]
+    fn pin_sequence_rejects_invalid_limit_before_trimming() {
+        // An invalid limit must fail before any mutation: with trim
+        // requested, neither trim, pin, nor fallback may run.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let error = pin_sequence(
+            0,
+            true,
+            || {
+                calls.borrow_mut().push("trim");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            },
+        )
+        .expect_err("zero limit is invalid");
+        assert!(matches!(error, Error::InvalidLimit(0)));
+        assert!(calls.borrow().is_empty());
+
+        // Only reachable where usize is 32-bit: on 64-bit targets every
+        // u32 MiB value fits the byte conversion.
+        #[cfg(target_pointer_width = "32")]
+        {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = pin_sequence(
+                u32::MAX,
+                true,
+                || {
+                    calls.borrow_mut().push("trim");
+                    Ok(())
+                },
+                || Ok(()),
+                || Ok(()),
+            )
+            .expect_err("overflowing limit is invalid");
+            assert!(matches!(error, Error::InvalidLimit(u32::MAX)));
+            assert!(calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn pin_sequence_falls_back_to_ceiling_only_on_win32_pin_error() {
         let calls = std::cell::RefCell::new(Vec::new());
         let outcome = pin_sequence(
@@ -631,6 +681,12 @@ mod tests {
                 actual: 2,
             },
             Error::InvalidLimit(0),
+            Error::OpenProcess {
+                pid: 1,
+                source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x8007_0005_u32 as i32,
+                )),
+            },
         ] {
             let calls = std::cell::RefCell::new(Vec::new());
             let error = pin_sequence(
@@ -646,7 +702,7 @@ mod tests {
             .expect_err("pin error surfaces directly");
             assert!(matches!(
                 error,
-                Error::PidReused { .. } | Error::InvalidLimit(0)
+                Error::PidReused { .. } | Error::InvalidLimit(0) | Error::OpenProcess { .. }
             ));
             assert!(calls.borrow().is_empty());
         }
@@ -771,6 +827,13 @@ mod tests {
         touch_all(&mut buf, 5);
         let after_release = working_set_mb(me).expect("ws after release");
 
+        // The public pin entry point runs the whole sequence live: trim,
+        // then hard floor and ceiling at 24 MB.
+        let pin_outcome = pin_working_set(me, 24, true).expect("pin_working_set");
+        touch_all(&mut buf, 6);
+        let while_pin_fn = working_set_mb(me).expect("ws while pinned via pin_working_set");
+
+        release(me).expect("release after pin_working_set");
         drop(buf);
 
         assert!(
@@ -806,6 +869,16 @@ mod tests {
         assert!(
             after_release >= 35.0 && after_release > while_pinned + 10.0,
             "expected release to allow expansion: capped={while_capped:.2} MB, released={after_release:.2} MB"
+        );
+        assert_eq!(pin_outcome.trim, PinTrim::Trimmed);
+        assert!(
+            pin_outcome.pinned && pin_outcome.pin_error.is_none(),
+            "expected pin_working_set to pin without fallback, got {pin_outcome:?}"
+        );
+        assert!(
+            (18.0..=30.0).contains(&while_pin_fn),
+            "expected pin_working_set(24, trim) to hold while touching 48 MB, \
+             got {while_pin_fn:.2} MB"
         );
     }
 }
