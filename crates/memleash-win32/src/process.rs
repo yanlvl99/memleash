@@ -684,6 +684,8 @@ mod tests {
                     0x8007_0005_u32 as i32,
                 )),
             },
+            // A process that exited cannot be capped either: no fallback.
+            Error::ProcessGone { pid: 1 },
         ] {
             let calls = std::cell::RefCell::new(Vec::new());
             let error = pin_sequence(
@@ -699,7 +701,10 @@ mod tests {
             .expect_err("pin error surfaces directly");
             assert!(matches!(
                 error,
-                Error::PidReused { .. } | Error::InvalidLimit(0) | Error::OpenProcess { .. }
+                Error::PidReused { .. }
+                    | Error::InvalidLimit(0)
+                    | Error::OpenProcess { .. }
+                    | Error::ProcessGone { .. }
             ));
             assert!(calls.borrow().is_empty());
         }

@@ -93,3 +93,39 @@ fn is_gone_code(code: HRESULT) -> bool {
 
 /// Convenience `Result` alias using [`enum@Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win32(code: u32) -> windows::core::Error {
+        windows::core::Error::from_hresult(HRESULT::from_win32(code))
+    }
+
+    #[test]
+    fn gone_codes_map_to_process_gone_and_denied_is_typed() {
+        for code in [ERROR_INVALID_PARAMETER.0, ERROR_NOT_FOUND.0] {
+            assert!(matches!(
+                Error::from_open_process(7, win32(code)),
+                Error::ProcessGone { pid: 7 }
+            ));
+            assert!(matches!(
+                Error::from_verified_operation(7, "SetProcessWorkingSetSizeEx", win32(code)),
+                Error::ProcessGone { pid: 7 }
+            ));
+        }
+
+        let denied = Error::from_open_process(7, win32(ERROR_ACCESS_DENIED.0));
+        assert!(matches!(denied, Error::OpenProcess { pid: 7, .. }));
+        assert!(denied.is_access_denied());
+
+        let denied_op =
+            Error::from_verified_operation(7, "EmptyWorkingSet", win32(ERROR_ACCESS_DENIED.0));
+        assert!(matches!(denied_op, Error::Win32 { .. }));
+        assert!(denied_op.is_access_denied());
+
+        assert!(!Error::ProcessGone { pid: 7 }.is_access_denied());
+        assert!(!Error::InvalidLimit(0).is_access_denied());
+        assert!(!Error::from_open_process(7, win32(6)).is_access_denied());
+    }
+}
