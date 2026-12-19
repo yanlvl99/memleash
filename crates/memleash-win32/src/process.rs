@@ -657,6 +657,20 @@ mod tests {
             Err(Error::InvalidLimit(0))
         ));
 
+        // A limit Windows itself rejects is Win32, never ProcessGone: the
+        // process is alive, and claiming it exited would mislead callers
+        // (and make pin skip its fallback). Rejected calls change nothing.
+        for result in [
+            cap(me, u32::MAX),
+            set_working_set_limits(me, u32::MAX, u32::MAX),
+            pin_working_set(me, u32::MAX, false).map(|_| ()),
+        ] {
+            assert!(
+                !matches!(result, Err(Error::ProcessGone { .. })),
+                "huge limit must not report the live process gone: {result:?}"
+            );
+        }
+
         let stale = ProcessId {
             pid: me.pid,
             creation_time: 0,
@@ -666,6 +680,23 @@ mod tests {
             pin_working_set(stale, 24, false),
             Err(Error::PidReused { .. })
         ));
+    }
+
+    #[test]
+    fn set_working_set_error_maps_gone_only_for_fixed_limits() {
+        let invalid = || windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(87));
+        // Caller-supplied limits: 87 may be the limit itself, stays Win32.
+        assert!(matches!(
+            set_working_set_error(7, invalid(), false),
+            Error::Win32 { .. }
+        ));
+        // Fixed limits (release): 87 can only mean the process exited.
+        assert!(matches!(
+            set_working_set_error(7, invalid(), true),
+            Error::ProcessGone { pid: 7 }
+        ));
+        let denied = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(5));
+        assert!(set_working_set_error(7, denied, true).is_access_denied());
     }
 
     fn win32_error() -> Error {
