@@ -488,10 +488,12 @@ pub fn image_path(target: ProcessId) -> Result<PathBuf> {
 /// Returns [`Error::OpenProcess`], [`Error::ProcessGone`],
 /// [`Error::PidReused`], or [`Error::Win32`].
 pub fn terminate(target: ProcessId, exit_code: u32, wait: Duration) -> Result<bool> {
-    let handle = ProcessHandle::open_verified(
-        target,
-        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-    )?;
+    // `SYNCHRONIZE` (0x0010_0000) is what lets the wait below observe
+    // the exit; without it `WaitForSingleObject` fails outright.
+    let access = PROCESS_ACCESS_RIGHTS(
+        PROCESS_TERMINATE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0 | 0x0010_0000,
+    );
+    let handle = ProcessHandle::open_verified(target, access)?;
     unsafe { TerminateProcess(handle.0, exit_code) }
         .map_err(|source| Error::from_verified_operation(target.pid, "TerminateProcess", source))?;
     // `u32::MAX` is `INFINITE` to `WaitForSingleObject`; cap below it so a
