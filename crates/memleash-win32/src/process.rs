@@ -494,7 +494,9 @@ pub fn terminate(target: ProcessId, exit_code: u32, wait: Duration) -> Result<bo
     )?;
     unsafe { TerminateProcess(handle.0, exit_code) }
         .map_err(|source| Error::from_verified_operation(target.pid, "TerminateProcess", source))?;
-    let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+    // `u32::MAX` is `INFINITE` to `WaitForSingleObject`; cap below it so a
+    // huge `wait` still times out instead of blocking forever.
+    let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
     let outcome = unsafe { WaitForSingleObject(handle.0, wait_ms) };
     if outcome == WAIT_OBJECT_0 {
         Ok(true)
