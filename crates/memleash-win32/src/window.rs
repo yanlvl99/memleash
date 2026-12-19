@@ -230,13 +230,21 @@ pub fn window_state(
     filter: impl Fn(&WindowCandidate) -> bool,
 ) -> (WindowState, Option<WindowCandidate>) {
     let is_foreground = foreground_pid().is_some_and(|fg| pids.contains(&fg));
-    let mut candidates: Vec<WindowCandidate> = find_windows(pids)
-        .into_iter()
-        .filter(|w| filter(w))
-        .collect();
-    candidates.sort_by_key(|w| (w.pid, w.hwnd));
+    let candidates = prepare_candidates(find_windows(pids), filter);
     let (state, rep) = classify_candidates(&candidates, main_pids, is_foreground);
     (state, rep.cloned())
+}
+
+/// Applies the caller's `filter` and sorts by `(pid, hwnd)`, so the
+/// representative pick does not depend on enumeration order.
+fn prepare_candidates(
+    candidates: Vec<WindowCandidate>,
+    filter: impl Fn(&WindowCandidate) -> bool,
+) -> Vec<WindowCandidate> {
+    let mut candidates: Vec<WindowCandidate> =
+        candidates.into_iter().filter(|w| filter(w)).collect();
+    candidates.sort_by_key(|w| (w.pid, w.hwnd));
+    candidates
 }
 
 /// [`classify_windows`] over the main-owned candidates when there are any,
@@ -399,6 +407,36 @@ mod tests {
         assert_eq!(rep.map(|w| w.hwnd), Some(32));
     }
 
+    #[test]
+    fn prepare_candidates_filters_and_orders_deterministically() {
+        // Equal areas: the representative is decided by the (pid, hwnd)
+        // order alone, so both enumeration orders must pick the same one.
+        let mut a = win(42, true, false, 1_000);
+        a.pid = 2;
+        let mut b = win(7, true, false, 1_000);
+        b.pid = 1;
+        let mut tiny = win(9, true, false, 100);
+        tiny.pid = 1;
+
+        for input in [
+            vec![a.clone(), tiny.clone(), b.clone()],
+            vec![b.clone(), tiny.clone(), a.clone()],
+        ] {
+            let prepared = prepare_candidates(input, |w| w.area >= 256);
+            assert_eq!(
+                prepared.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+                [7, 42],
+                "filter drops the tiny window, order is (pid, hwnd)"
+            );
+            let (state, rep) = classify_candidates(&prepared, &[], false);
+            assert_eq!(state, WindowState::BackgroundVisible);
+            assert_eq!(rep.map(|w| w.hwnd), Some(42));
+        }
+
+        // A filter rejecting everything leaves no candidates at all.
+        assert!(prepare_candidates(vec![a, b], |_| false).is_empty());
+    }
+
     struct TestWindow(HWND);
 
     impl TestWindow {
@@ -471,6 +509,16 @@ mod tests {
         assert!(cand.area > 0);
         assert!(matches!(
             window_state(&[pid], &[pid], |_| true).0,
+            WindowState::BackgroundVisible | WindowState::Foreground
+        ));
+        // The caller's filter is honored live: rejecting every candidate
+        // reads as not found, an area floor keeps the real window.
+        assert_eq!(
+            window_state(&[pid], &[pid], |_| false).0,
+            WindowState::NotFound
+        );
+        assert!(matches!(
+            window_state(&[pid], &[pid], |w| w.area >= 256).0,
             WindowState::BackgroundVisible | WindowState::Foreground
         ));
 
