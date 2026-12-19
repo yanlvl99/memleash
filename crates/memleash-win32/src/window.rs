@@ -245,6 +245,33 @@ mod tests {
             WindowState::Minimized
         );
 
+        // Focus alone is not foreground when nothing is on screen: a
+        // leftover window can hold focus after a tray hide.
+        let leftover_focus = [win(5, false, false, 1_920_000)];
+        assert_eq!(
+            classify_windows(&leftover_focus, true).0,
+            WindowState::Hidden
+        );
+
+        // Any window on screen satisfies the foreground requirement, even
+        // a minimized one next to a hidden main window.
+        let iconic_on_screen = [win(6, false, false, 1_920_000), win(7, true, true, 0)];
+        assert_eq!(
+            classify_windows(&iconic_on_screen, true).0,
+            WindowState::Foreground
+        );
+
+        // The representative window is the largest visible one, not a
+        // larger hidden one; minimized picks the largest iconic one.
+        let mixed = [win(8, false, false, 9_000), win(9, true, false, 100)];
+        let (state, rep) = classify_windows(&mixed, false);
+        assert_eq!(state, WindowState::BackgroundVisible);
+        assert_eq!(rep.map(|w| w.hwnd), Some(9));
+        let minimized_pair = [win(10, false, true, 100), win(11, false, true, 9_000)];
+        let (state, rep) = classify_windows(&minimized_pair, false);
+        assert_eq!(state, WindowState::Minimized);
+        assert_eq!(rep.map(|w| w.hwnd), Some(11));
+
         // An iconic window counts as minimized even off screen.
         let iconic_off_screen = [win(4, false, true, 0)];
         assert_eq!(
