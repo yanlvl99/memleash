@@ -36,8 +36,9 @@ pub struct ScannedProcess {
     pub sub_label: Option<String>,
     /// Stable PID-free identity (`"{role}:{sub_label}"` or `role`).
     pub identity: String,
-    /// Limits and management policy for the matched role.
-    pub config: RoleConfig,
+    /// Limits and management policy for the matched role, or `None` for a
+    /// classification-only profile. Batch actions skip `None`.
+    pub config: Option<RoleConfig>,
     /// Point-in-time working-set, page-fault, and CPU counters, or `None` if inspection failed.
     pub metrics: Option<ProcessMetrics>,
     /// `true` if this PID currently owns the foreground window.
@@ -95,7 +96,7 @@ impl AppSnapshot {
     {
         let mut report = ActionReport::default();
         for proc in &self.processes {
-            if !proc.config.managed {
+            if !proc.config.is_some_and(|config| config.managed) {
                 report.skipped += 1;
                 continue;
             }
@@ -107,12 +108,14 @@ impl AppSnapshot {
         report
     }
 
-    /// Applies [`cap`] with `proc.config.initial_mb` to every managed process in the snapshot.
+    /// Applies [`cap`] with the role config's `initial_mb` to every managed process in the snapshot.
+    /// Processes without a config (classification-only profile) are skipped.
     ///
     /// When `trim` is `true`, calls [`empty_working_set`] right after capping each process.
     pub fn cap_all(&self, trim: bool) -> ActionReport {
         self.run_for_managed(|proc| {
-            cap(proc.info.id, proc.config.initial_mb)?;
+            let config = proc.config.expect("managed processes carry a config");
+            cap(proc.info.id, config.initial_mb)?;
             if trim {
                 empty_working_set(proc.info.id)?;
             }
@@ -176,7 +179,7 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
             role: class.role.to_string(),
             sub_label: class.sub_label,
             identity: class.identity,
-            config: *class.config,
+            config: class.config.copied(),
             metrics,
             is_foreground,
             is_audio,
@@ -209,7 +212,7 @@ mod tests {
             role: "Main".to_string(),
             sub_label: None,
             identity: "Main".to_string(),
-            config,
+            config: Some(config),
             metrics: None,
             is_foreground: false,
             is_audio: false,

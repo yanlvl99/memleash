@@ -8,7 +8,7 @@ struct RoleDefinition {
     name: String,
     rule: MatchRule,
     sub_labels: Vec<SubLabelRule>,
-    config: RoleConfig,
+    config: Option<RoleConfig>,
 }
 
 /// Result of classifying a process against an [`AppProfile`].
@@ -20,8 +20,9 @@ pub struct Classification<'a> {
     pub sub_label: Option<String>,
     /// Stable PID-free key: `"{role}:{sub_label}"` when a sub-label is present, otherwise `role`.
     pub identity: String,
-    /// Limits and management policy for the matched role.
-    pub config: &'a RoleConfig,
+    /// Limits and management policy for the matched role, or `None` for a
+    /// classification-only profile that carries no limits.
+    pub config: Option<&'a RoleConfig>,
 }
 
 /// Ordered set of rules describing how to classify a target executable's processes.
@@ -30,7 +31,7 @@ pub struct AppProfile {
     exe_name: String,
     roles: Vec<RoleDefinition>,
     fallback_name: String,
-    fallback_config: RoleConfig,
+    fallback_config: Option<RoleConfig>,
 }
 
 impl AppProfile {
@@ -40,7 +41,7 @@ impl AppProfile {
             exe_name: exe_name.into(),
             roles: Vec::new(),
             fallback_name: "Helper".to_string(),
-            fallback_config: RoleConfig::new(4, 48),
+            fallback_config: Some(RoleConfig::new(4, 48)),
         }
     }
 
@@ -113,6 +114,17 @@ impl AppProfile {
         &self.exe_name
     }
 
+    /// Drops every role's limits, keeping only classification: for callers
+    /// that own the limit policy and only need role, sub-label, and identity
+    /// from a preset such as [`AppProfile::chromium`].
+    pub fn classification_only(mut self) -> Self {
+        for def in &mut self.roles {
+            def.config = None;
+        }
+        self.fallback_config = None;
+        self
+    }
+
     /// Classifies a process against the profile's rules in registration order.
     ///
     /// Returns the first matching rule, or the fallback role if none match.
@@ -128,7 +140,7 @@ impl AppProfile {
                     role: &def.name,
                     sub_label,
                     identity,
-                    config: &def.config,
+                    config: def.config.as_ref(),
                 };
             }
         }
@@ -137,7 +149,7 @@ impl AppProfile {
             role: &self.fallback_name,
             sub_label: None,
             identity: self.fallback_name.clone(),
-            config: &self.fallback_config,
+            config: self.fallback_config.as_ref(),
         }
     }
 }
@@ -148,19 +160,20 @@ pub struct AppProfileBuilder {
     exe_name: String,
     roles: Vec<RoleDefinition>,
     fallback_name: String,
-    fallback_config: RoleConfig,
+    fallback_config: Option<RoleConfig>,
 }
 
 impl AppProfileBuilder {
     /// Appends a role rule. Earlier rules take precedence during [`AppProfile::classify`].
-    pub fn role(mut self, name: impl Into<String>, rule: MatchRule, config: RoleConfig) -> Self {
-        self.roles.push(RoleDefinition {
-            name: name.into(),
-            rule,
-            sub_labels: Vec::new(),
-            config,
-        });
-        self
+    pub fn role(self, name: impl Into<String>, rule: MatchRule, config: RoleConfig) -> Self {
+        self.push_role(name, rule, Vec::new(), Some(config))
+    }
+
+    /// Appends a classification-only role rule: it names the role but
+    /// carries no limits, so no placeholder [`RoleConfig`] is needed when
+    /// the caller owns the policy.
+    pub fn role_classified(self, name: impl Into<String>, rule: MatchRule) -> Self {
+        self.push_role(name, rule, Vec::new(), None)
     }
 
     /// Appends a role rule that also extracts a sub-label via `sub_label`.
@@ -178,16 +191,47 @@ impl AppProfileBuilder {
     /// extracts one, so a value-derived label can fall back to a constant
     /// marker label.
     pub fn role_with_subs(
-        mut self,
+        self,
         name: impl Into<String>,
         rule: MatchRule,
         sub_labels: impl IntoIterator<Item = SubLabelRule>,
         config: RoleConfig,
     ) -> Self {
+        self.push_role(name, rule, sub_labels.into_iter().collect(), Some(config))
+    }
+
+    /// Classification-only [`AppProfileBuilder::role_with_sub`]: sub-label
+    /// extraction without limits.
+    pub fn role_classified_with_sub(
+        self,
+        name: impl Into<String>,
+        rule: MatchRule,
+        sub_label: SubLabelRule,
+    ) -> Self {
+        self.role_classified_with_subs(name, rule, [sub_label])
+    }
+
+    /// Classification-only [`AppProfileBuilder::role_with_subs`].
+    pub fn role_classified_with_subs(
+        self,
+        name: impl Into<String>,
+        rule: MatchRule,
+        sub_labels: impl IntoIterator<Item = SubLabelRule>,
+    ) -> Self {
+        self.push_role(name, rule, sub_labels.into_iter().collect(), None)
+    }
+
+    fn push_role(
+        mut self,
+        name: impl Into<String>,
+        rule: MatchRule,
+        sub_labels: Vec<SubLabelRule>,
+        config: Option<RoleConfig>,
+    ) -> Self {
         self.roles.push(RoleDefinition {
             name: name.into(),
             rule,
-            sub_labels: sub_labels.into_iter().collect(),
+            sub_labels,
             config,
         });
         self
@@ -196,7 +240,14 @@ impl AppProfileBuilder {
     /// Sets the fallback role used when no rule matches (defaults to `"Helper"` with `4..=48` MB).
     pub fn fallback(mut self, name: impl Into<String>, config: RoleConfig) -> Self {
         self.fallback_name = name.into();
-        self.fallback_config = config;
+        self.fallback_config = Some(config);
+        self
+    }
+
+    /// Classification-only fallback: names the role, carries no limits.
+    pub fn fallback_classified(mut self, name: impl Into<String>) -> Self {
+        self.fallback_name = name.into();
+        self.fallback_config = None;
         self
     }
 
@@ -221,11 +272,11 @@ mod tests {
 
         let main = profile.classify("app.exe", true, false);
         assert_eq!(main.identity, "Main");
-        assert_eq!(main.config.max_mb, 38);
+        assert_eq!(main.config.expect("preset config").max_mb, 38);
 
         let audio = profile.classify("app.exe --type=renderer", true, true);
         assert_eq!(audio.identity, "Audio");
-        assert_eq!(audio.config.min_mb, 25);
+        assert_eq!(audio.config.expect("preset config").min_mb, 25);
 
         let renderer = profile.classify(
             "app.exe --type=renderer --renderer-client-id=6",
@@ -259,8 +310,9 @@ mod tests {
         let profile = AppProfile::single("game.exe", cfg);
         let class = profile.classify("game.exe", true, false);
         assert_eq!(class.identity, "Main");
-        assert_eq!(class.config.initial_mb, 32);
-        assert!(!class.config.managed);
+        let config = class.config.expect("single config");
+        assert_eq!(config.initial_mb, 32);
+        assert!(!config.managed);
     }
 
     #[test]
@@ -272,7 +324,7 @@ mod tests {
             false,
         );
         assert_eq!(audio.identity, "Audio");
-        assert_eq!(audio.config.min_mb, 25);
+        assert_eq!(audio.config.expect("preset config").min_mb, 25);
 
         let custom = AppProfile::builder("custom.exe")
             .role(

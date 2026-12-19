@@ -48,8 +48,8 @@ fn main() -> memleash::Result<()> {
                 "  PID {:>6} | {:<18} | cap {:>2}-{:<2} MB | WS: {:>6.2} MB | CPU: {:>8.1} ms{}",
                 proc.info.id.pid,
                 proc.identity,
-                proc.config.min_mb,
-                proc.config.max_mb,
+                proc.config.map_or(0, |config| config.min_mb),
+                proc.config.map_or(0, |config| config.max_mb),
                 m.working_set_mb,
                 m.cpu_time_ms,
                 focus
