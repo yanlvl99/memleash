@@ -657,19 +657,32 @@ mod tests {
             Err(Error::InvalidLimit(0))
         ));
 
-        // A limit Windows itself rejects is Win32, never ProcessGone: the
-        // process is alive, and claiming it exited would mislead callers
-        // (and make pin skip its fallback). Rejected calls change nothing.
-        for result in [
-            cap(me, u32::MAX),
-            set_working_set_limits(me, u32::MAX, u32::MAX),
-            pin_working_set(me, u32::MAX, false).map(|_| ()),
-        ] {
-            assert!(
-                matches!(result, Err(Error::Win32 { .. })),
-                "huge limit must stay Win32, not report the live process gone: {result:?}"
-            );
+        // A huge caller limit never reports the live process gone. The
+        // hard-minimum set is rejected by Windows and stays Win32; a huge
+        // ceiling-only cap may simply be accepted, and pin then reports
+        // the rejected pin in its outcome instead of skipping fallback.
+        assert!(
+            matches!(
+                set_working_set_limits(me, u32::MAX, u32::MAX),
+                Err(Error::Win32 { .. })
+            ),
+            "huge hard limits must stay Win32"
+        );
+        assert!(
+            matches!(cap(me, u32::MAX), Ok(()) | Err(Error::Win32 { .. })),
+            "huge cap must be accepted or Win32, never ProcessGone"
+        );
+        match pin_working_set(me, u32::MAX, false) {
+            Ok(outcome) => assert!(
+                matches!(outcome.pin_error, Some(Error::Win32 { .. })),
+                "rejected pin must report Win32: {outcome:?}"
+            ),
+            Err(error) => assert!(
+                matches!(error, Error::Win32 { .. }),
+                "huge pin must fail as Win32, never ProcessGone: {error:?}"
+            ),
         }
+        let _ = release(me);
 
         let stale = ProcessId {
             pid: me.pid,
