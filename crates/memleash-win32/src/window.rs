@@ -214,14 +214,19 @@ fn classify_refs<'a>(
 ///
 /// `filter` drops candidates the caller does not count as real windows
 /// (for example, support surfaces with a tiny area). When any surviving
-/// candidate belongs to a PID in `root_pids`, only those candidates decide
-/// the state: helper processes can own titled windows too, but the root
-/// process's window is the one that represents the app. Candidates are
-/// sorted by `(pid, hwnd)` first, so the representative pick is
-/// deterministic between calls.
+/// candidate belongs to a PID in `main_pids`, only those candidates decide
+/// the state: helper processes can own titled windows too, but the main
+/// process's window is the one that represents the app — an orphan helper
+/// left visible must not mask a main window hidden to the tray. Pass the
+/// principal PIDs (see `ScannedProcess::is_main` in the root crate), not
+/// tree roots. Candidates are sorted by `(pid, hwnd)` first, so the
+/// representative pick is deterministic between calls. Only the state and
+/// representative come back; the candidate pool behind them is not
+/// returned, so callers logging pool evidence re-enumerate with
+/// [`find_windows`].
 pub fn window_state(
     pids: &[u32],
-    root_pids: &[u32],
+    main_pids: &[u32],
     filter: impl Fn(&WindowCandidate) -> bool,
 ) -> (WindowState, Option<WindowCandidate>) {
     let is_foreground = foreground_pid().is_some_and(|fg| pids.contains(&fg));
@@ -230,20 +235,20 @@ pub fn window_state(
         .filter(|w| filter(w))
         .collect();
     candidates.sort_by_key(|w| (w.pid, w.hwnd));
-    let (state, rep) = classify_candidates(&candidates, root_pids, is_foreground);
+    let (state, rep) = classify_candidates(&candidates, main_pids, is_foreground);
     (state, rep.cloned())
 }
 
-/// [`classify_windows`] over the root-owned candidates when there are any,
+/// [`classify_windows`] over the main-owned candidates when there are any,
 /// otherwise over all of them.
 fn classify_candidates<'a>(
     candidates: &'a [WindowCandidate],
-    root_pids: &[u32],
+    main_pids: &[u32],
     is_foreground: bool,
 ) -> (WindowState, Option<&'a WindowCandidate>) {
     let preferred: Vec<&WindowCandidate> = candidates
         .iter()
-        .filter(|w| root_pids.contains(&w.pid))
+        .filter(|w| main_pids.contains(&w.pid))
         .collect();
     if preferred.is_empty() {
         let refs: Vec<&WindowCandidate> = candidates.iter().collect();
@@ -365,30 +370,30 @@ mod tests {
     }
 
     #[test]
-    fn root_candidates_decide_window_state_over_helpers() {
+    fn main_candidates_decide_window_state_over_helpers() {
         let mut helper_visible = win(30, true, false, 9_000);
         helper_visible.pid = 2;
-        let mut root_hidden = win(31, false, false, 100);
-        root_hidden.pid = 1;
-        let candidates = [helper_visible, root_hidden];
+        let mut main_hidden = win(31, false, false, 100);
+        main_hidden.pid = 1;
+        let candidates = [helper_visible, main_hidden];
 
-        // The root's hidden window decides: helper visibility does not
-        // mask a tray-hidden root.
+        // The main window hidden to the tray decides: an orphan helper
+        // left visible does not mask it.
         let (state, rep) = classify_candidates(&candidates, &[1], false);
         assert_eq!(state, WindowState::Hidden);
         assert_eq!(rep.map(|w| w.hwnd), Some(31));
 
-        // No root candidate: every candidate counts again.
+        // No main candidate: every candidate counts again.
         let (state, rep) = classify_candidates(&candidates, &[99], false);
         assert_eq!(state, WindowState::BackgroundVisible);
         assert_eq!(rep.map(|w| w.hwnd), Some(30));
 
-        // Root visible over helper minimized: root still represents.
-        let mut root_visible = win(32, true, false, 100);
-        root_visible.pid = 1;
+        // Main visible over helper minimized: main still represents.
+        let mut main_visible = win(32, true, false, 100);
+        main_visible.pid = 1;
         let mut helper_minimized = win(33, false, true, 9_000);
         helper_minimized.pid = 2;
-        let candidates = [helper_minimized, root_visible];
+        let candidates = [helper_minimized, main_visible];
         let (state, rep) = classify_candidates(&candidates, &[1], false);
         assert_eq!(state, WindowState::BackgroundVisible);
         assert_eq!(rep.map(|w| w.hwnd), Some(32));

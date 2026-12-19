@@ -46,8 +46,14 @@ pub struct ScannedProcess {
     /// `true` if this PID currently owns an active WASAPI audio session.
     pub is_audio: bool,
     /// `true` if this process's parent is not among the discovered
-    /// processes: a root of the application's process tree.
+    /// processes: a root of the application's process tree. Not the same
+    /// as [`ScannedProcess::is_main`]: an orphan helper whose parent is
+    /// gone is a tree root without being the principal.
     pub is_root: bool,
+    /// `true` if this is the principal process: its command line carries
+    /// no `--type` switch (see `Classification::is_main`). This is the
+    /// set to pass as `main_pids` to [`window_state`].
+    pub is_main: bool,
 }
 
 /// Summary returned by [`AppSnapshot`] batch actions (`cap_all`, `empty_all`, `release_all`).
@@ -185,14 +191,7 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
     };
     let fg = foreground_pid();
 
-    let pid_list: Vec<u32> = raw_processes.iter().map(|p| p.id.pid).collect();
-    let pid_set: HashSet<u32> = pid_list.iter().copied().collect();
-    let root_pids: Vec<u32> = raw_processes
-        .iter()
-        .filter(|p| !pid_set.contains(&p.parent_pid))
-        .map(|p| p.id.pid)
-        .collect();
-    let (win_state, main_window) = window_state(&pid_list, &root_pids, |_| true);
+    let pid_set: HashSet<u32> = raw_processes.iter().map(|p| p.id.pid).collect();
 
     let mut processes = Vec::with_capacity(raw_processes.len());
     for info in raw_processes {
@@ -214,8 +213,19 @@ fn scan_discovery(profile: &AppProfile, discovery: ProcessDiscovery) -> AppSnaps
             is_foreground,
             is_audio,
             is_root,
+            is_main: class.is_main,
         });
     }
+
+    // The principal's window decides the state, not a tree root's: an
+    // orphan helper left visible must not mask a main hidden to the tray.
+    let pid_list: Vec<u32> = processes.iter().map(|p| p.info.id.pid).collect();
+    let main_pids: Vec<u32> = processes
+        .iter()
+        .filter(|p| p.is_main)
+        .map(|p| p.info.id.pid)
+        .collect();
+    let (win_state, main_window) = window_state(&pid_list, &main_pids, |_| true);
 
     AppSnapshot {
         exe_name: profile.exe_name().to_string(),
@@ -248,6 +258,7 @@ mod tests {
             is_foreground: false,
             is_audio: false,
             is_root: false,
+            is_main: false,
         }
     }
 
