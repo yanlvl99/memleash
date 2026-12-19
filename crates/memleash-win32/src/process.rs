@@ -666,8 +666,8 @@ mod tests {
             pin_working_set(me, u32::MAX, false).map(|_| ()),
         ] {
             assert!(
-                !matches!(result, Err(Error::ProcessGone { .. })),
-                "huge limit must not report the live process gone: {result:?}"
+                matches!(result, Err(Error::Win32 { .. })),
+                "huge limit must stay Win32, not report the live process gone: {result:?}"
             );
         }
 
