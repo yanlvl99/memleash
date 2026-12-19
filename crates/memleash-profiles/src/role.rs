@@ -197,6 +197,26 @@ mod tests {
         assert!(!MatchRule::IsRoot.matches("app.exe", false, false));
         assert!(MatchRule::IsAudio.matches("app.exe", false, true));
         assert!(MatchRule::Any.matches("", false, false));
+
+        // Flag patterns tolerate any spacing around `=`, and the value
+        // only has to be a prefix of the flag's actual value.
+        let renderer = MatchRule::cmd_contains("--type=renderer");
+        assert!(renderer.matches("app.exe --type = renderer", false, false));
+        assert!(renderer.matches("app.exe --type= renderer", false, false));
+        assert!(renderer.matches("app.exe --type =renderer", false, false));
+        assert!(renderer.matches("app.exe --type renderer", false, false));
+        assert!(!renderer.matches("app.exe --type = gpu-process", false, false));
+        let audio = MatchRule::cmd_contains("--utility-sub-type=audio");
+        assert!(audio.matches(
+            "app.exe --type=utility --utility-sub-type = audio.mojom.AudioService",
+            false,
+            false
+        ));
+        assert!(!audio.matches(
+            "app.exe --type=utility --utility-sub-type=network.mojom.NetworkService",
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -218,6 +238,13 @@ mod tests {
             Some("network".to_string())
         );
         assert_eq!(utility.extract("app.exe --type=utility"), None);
+
+        let ext = SubLabelRule::constant("--extension-process", "ext");
+        assert_eq!(
+            ext.extract("app.exe --type=renderer --extension-process"),
+            Some("ext".to_string())
+        );
+        assert_eq!(ext.extract("app.exe --type=renderer"), None);
     }
 
     #[test]

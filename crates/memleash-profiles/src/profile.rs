@@ -291,4 +291,79 @@ mod tests {
         );
         assert_eq!(custom.classify("custom.exe", false, false).identity, "Idle");
     }
+
+    #[test]
+    fn chromium_spaced_flags_audio_tokens_and_extension_renderer() {
+        let profile = AppProfile::chromium("Spotify.exe");
+
+        // Spaced flag spellings classify like the compact ones.
+        assert_eq!(
+            profile
+                .classify(
+                    "Spotify.exe --type = renderer --renderer-client-id = 7",
+                    false,
+                    false
+                )
+                .identity,
+            "Renderer:#7"
+        );
+        assert_eq!(
+            profile
+                .classify("Spotify.exe --type = gpu-process", false, false)
+                .identity,
+            "GPU"
+        );
+        assert_eq!(
+            profile
+                .classify(
+                    "Spotify.exe --type = utility --utility-sub-type = network.mojom.NetworkService",
+                    false,
+                    false
+                )
+                .identity,
+            "Utility:network"
+        );
+
+        // The audio-service tokens classify Audio without a live session.
+        for cmd in [
+            "Spotify.exe --type=utility --utility-sub-type=audio",
+            "Spotify.exe --type = utility --utility-sub-type = audio",
+            "Spotify.exe --audio-service",
+        ] {
+            assert_eq!(
+                profile.classify(cmd, false, false).identity,
+                "Audio",
+                "{cmd}"
+            );
+        }
+
+        // Extension renderer without a client id is `ext`; with one, the id
+        // wins; a plain renderer stays unlabeled.
+        assert_eq!(
+            profile
+                .classify(
+                    "Spotify.exe --type=renderer --extension-process",
+                    false,
+                    false
+                )
+                .identity,
+            "Renderer:ext"
+        );
+        assert_eq!(
+            profile
+                .classify(
+                    "Spotify.exe --type=renderer --extension-process --renderer-client-id=7",
+                    false,
+                    false
+                )
+                .identity,
+            "Renderer:#7"
+        );
+        assert_eq!(
+            profile
+                .classify("Spotify.exe --type=renderer", false, false)
+                .identity,
+            "Renderer"
+        );
+    }
 }
